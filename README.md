@@ -1,5 +1,17 @@
 # TP-Link EX20v — OpenWrt Portu
 
+### Donanım
+
+* **SoC:** EcoNet EN7528, 2 çekirdekli MIPS 1004Kc @ 900 MHz, little-endian
+* **RAM:** 512 MB DDR (kullanılabilir pencere ~432 MB; üst kısım SoC'nin kendi
+  I/O register alanıyla çakışıyor)
+* **Flash:** 512 MB SPI-NAND
+* **Switch:** Harici çip yok — 3x LAN + 1x WAN portu SoC'ye gömülü (internal GSW)
+* **Wi-Fi:** İki ayrı MediaTek Wi-Fi 6 çipi — 2.4 GHz MT7905DEN + 5 GHz MT7975DN
+  (AX1800 sınıfı)
+* **USB:** 1x USB 2.0 (xHCI donanımı SuperSpeed'e kadar destekliyor ama kartta
+  yalnızca USB 2.0 konektörü var)
+
 ### Sorumluluk Reddi Beyanı
 
 İşbu kaynak kodu, tarafımızca herhangi bir garanti veya taahhüt verilmeksizin,
@@ -31,6 +43,31 @@ WAN portu, kullanılan altyapıya göre farklı bir VLAN ile çalışır:
 * Türkcell Superonline altyapısı: `eth0.2`
 
 Bu, cihazın programlaması gereği böyledir.
+
+**Not: Türk Telekom Tivibu IPTV veya Süperonline TV+ kullanıcılarının
+dikkatine.** Bu servisler IPTV yayınını aynı hat üzerinde ayrı bir VLAN ile
+taşır. Bu cihazda IPTV için bir LAN portu, **yeniden derleme gerekmeden**,
+çalışma zamanında ayarlanabilir:
+
+```
+uci set ex20v_iptv.main.lan='3'    # LAN3'ü IPTV portu yap (1, 2 veya 3 olabilir)
+uci set ex20v_iptv.main.vid='55'   # Tivibu. Superonline TV+ icin 103
+uci commit ex20v_iptv
+/etc/init.d/ex20v-iptv start       # aninda uygulanir, reboot gerekmez
+```
+
+Kapatmak için:
+
+```
+uci set ex20v_iptv.main.lan='0'
+uci commit ex20v_iptv
+/etc/init.d/ex20v-iptv start
+```
+
+**Türk Telekom Tivibu IPTV çok sayıda müşteride test edilmiştir ve
+çalıştığı belgelenmiştir. Süperonline TV+ ile çalışıp çalışmadığı ise
+BELİRSİZDİR** — yukarıdaki VLAN 103 değeri doğrulanmamıştır, kendi
+riskinizle deneyin.
 
 ### Dikkat ve Sınırlar
 
@@ -123,6 +160,19 @@ kararlılığı ve genel kararlılık odaklı geliştirmelerdir.
 
 ---
 
+### Hardware
+
+* **SoC:** EcoNet EN7528, dual-core MIPS 1004Kc @ 900 MHz, little-endian
+* **RAM:** 512 MB DDR (usable window ~432 MB; the rest overlaps the SoC's own
+  I/O register space)
+* **Flash:** 512 MB SPI-NAND
+* **Switch:** No external chip — 3x LAN + 1x WAN ports are built into the SoC
+  (internal GSW)
+* **Wi-Fi:** Two separate MediaTek Wi-Fi 6 chips — 2.4 GHz MT7905DEN + 5 GHz
+  MT7975DN (AX1800 class)
+* **USB:** 1x USB 2.0 (the xHCI silicon supports SuperSpeed, but the board only
+  wires a USB 2.0 connector)
+
 ### Disclaimer (English)
 
 This source code is provided "as is", without any warranty or commitment of any kind. The user is solely responsible for any malfunction, data loss, or damage resulting from installing or using this software on their device. Restoring the original stock firmware is also entirely at the user's own risk. No free support is provided.
@@ -146,6 +196,31 @@ The WAN port uses a different VLAN depending on the network infrastructure:
 * Türkcell Superonline infrastructure: `eth0.2`
 
 This is determined by the device's firmware programming.
+
+**Note: attention Türk Telekom Tivibu IPTV or Superonline TV+ users.**
+These services carry their IPTV feed over a separate VLAN on the same
+line. On this device, an IPTV LAN port can be configured at runtime,
+**with no rebuild required**:
+
+```
+uci set ex20v_iptv.main.lan='3'    # make LAN3 the IPTV port (1, 2, or 3)
+uci set ex20v_iptv.main.vid='55'   # Tivibu. Use 103 for Superonline TV+
+uci commit ex20v_iptv
+/etc/init.d/ex20v-iptv start       # applies immediately, no reboot needed
+```
+
+To turn it off:
+
+```
+uci set ex20v_iptv.main.lan='0'
+uci commit ex20v_iptv
+/etc/init.d/ex20v-iptv start
+```
+
+**Türk Telekom Tivibu IPTV has been tested on a large number of
+customers and is confirmed to work. Whether it works with Superonline
+TV+ is UNKNOWN** -- the VLAN 103 value above is unverified, try it at
+your own risk.
 
 ### Caution and Limits (English)
 
