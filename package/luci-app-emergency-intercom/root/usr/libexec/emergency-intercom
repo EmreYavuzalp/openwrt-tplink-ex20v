@@ -1,0 +1,496 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Emre Yavuzalp
+#
+# Backend helper for luci-app-emergency-intercom.
+#
+# Designed to coexist safely with an Asterisk instance that is already doing
+# something else (e.g. an operator VoIP/IMS line): it NEVER overwrites or
+# truncates the main pjsip.conf/extensions.conf (only appends a single
+# "#include" line to each, once), writes all of its own config into separate
+# *_emergency-intercom.conf files, uses a uniquely-named transport object so
+# it cannot collide with an existing transport-udp, and refuses (skips) any
+# extension number that already exists as a section in the main pjsip.conf.
+# Disabling the intercom never stops or disables the shared asterisk service.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+. /lib/functions.sh
+
+PJSIP_CONF=/etc/asterisk/pjsip.conf
+EXT_CONF=/etc/asterisk/extensions.conf
+PJSIP_INCLUDE_NAME="pjsip_emergency-intercom.conf"
+EXT_INCLUDE_NAME="extensions_emergency-intercom.conf"
+PJSIP_INCLUDE="/etc/asterisk/$PJSIP_INCLUDE_NAME"
+EXT_INCLUDE="/etc/asterisk/$EXT_INCLUDE_NAME"
+MARKER="; Managed by luci-app-emergency-intercom"
+TRANSPORT_NAME="transport-udp-emergency-intercom"
+CONTEXT_NAME="emergency-intercom"
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+}
+
+sanitize_name() {
+	printf '%s' "$1" | tr -d '"\r\n<>\\' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+detect_lan_ip() {
+	local cfg_ip ip
+	cfg_ip="$(uci -q get emergency_intercom.main.bind_addr 2>/dev/null)"
+	if [ -n "$cfg_ip" ]; then
+		printf '%s' "$cfg_ip"
+		return
+	fi
+	ip="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+	if [ -z "$ip" ]; then
+		ip="$(uci -q get network.lan.ipaddr 2>/dev/null | awk '{print $1}' | cut -d/ -f1)"
+	fi
+	printf '%s' "${ip:-192.168.1.1}"
+}
+
+is_asterisk_running() {
+	pidof asterisk >/dev/null 2>&1
+}
+
+list_main_exts() {
+	[ -f "$PJSIP_CONF" ] || return 0
+	sed -n 's/^\[\([0-9][0-9]*\)\].*/\1/p' "$PJSIP_CONF" 2>/dev/null | sort -u
+}
+
+cmd_status() {
+	local enabled sip_port lan_ip running installed contacts_json reserved_json first ext uri ip_port
+	enabled="$(uci -q get emergency_intercom.main.enabled 2>/dev/null)"
+	[ "$enabled" = "1" ] && enabled="true" || enabled="false"
+
+	sip_port="$(uci -q get emergency_intercom.main.sip_port 2>/dev/null)"
+	[ -n "$sip_port" ] || sip_port="5070"
+
+	lan_ip="$(detect_lan_ip)"
+
+	if command -v asterisk >/dev/null 2>&1; then
+		installed="true"
+	else
+		installed="false"
+	fi
+
+	if is_asterisk_running; then
+		running="true"
+	else
+		running="false"
+	fi
+
+	reserved_json="["
+	first=1
+	for ext in $(list_main_exts); do
+		[ "$first" = "1" ] && first=0 || reserved_json="${reserved_json},"
+		reserved_json="${reserved_json}\"$(json_escape "$ext")\""
+	done
+	reserved_json="${reserved_json}]"
+
+	EXT_LIST=""
+	EXT_COUNT=0
+	EXT_SKIPPED=""
+	if [ "$enabled" = "true" ]; then
+		config_load emergency_intercom
+		config_foreach collect_ext extension
+	fi
+
+	contacts_json="{"
+	first=1
+	if [ "$running" = "true" ] && [ "$installed" = "true" ] && [ -n "$EXT_LIST" ]; then
+		while read -r line; do
+			case "$line" in
+				*Contact:*/sip:*)
+					uri="$(printf '%s\n' "$line" | awk '{print $2}')"
+					ext="${uri%%/*}"
+					ip_port="${uri#*@}"
+					ip_port="${ip_port%%;*}"
+					case " $EXT_LIST " in
+						*" $ext "*)
+							if [ -n "$ext" ] && [ -n "$ip_port" ]; then
+								[ "$first" = "1" ] && first=0 || contacts_json="${contacts_json},"
+								contacts_json="${contacts_json}\"$(json_escape "$ext")\":\"$(json_escape "$ip_port")\""
+							fi
+							;;
+					esac
+					;;
+			esac
+		done <<EOF
+$(asterisk -rx "pjsip show contacts" </dev/null 2>/dev/null | tr -s ' ')
+EOF
+	fi
+	contacts_json="${contacts_json}}"
+
+	printf '{"running":%s,"enabled":%s,"asterisk_installed":%s,"lan_ip":"%s","sip_port":%s,"contacts":%s,"reserved_exts":%s}\n' \
+		"$running" "$enabled" "$installed" "$(json_escape "$lan_ip")" "$sip_port" "$contacts_json" "$reserved_json"
+}
+
+backup_once() {
+	local f="$1"
+	if [ -f "$f" ] && ! grep -qF "$MARKER" "$f" 2>/dev/null; then
+		[ -f "${f}.pre-intercom.bak" ] || cp "$f" "${f}.pre-intercom.bak" 2>/dev/null || true
+	fi
+}
+
+# Appends a single "#include <name>" line to a main asterisk config file,
+# once. Never truncates or rewrites anything already in that file.
+ensure_include() {
+	local main="$1" inc="$2"
+	[ -f "$main" ] || : > "$main"
+	grep -qF "#include $inc" "$main" 2>/dev/null && return 0
+	backup_once "$main"
+	{
+		printf '\n%s\n#include %s\n' "$MARKER" "$inc"
+	} >> "$main"
+}
+
+# True if the MAIN (non-managed) config already defines this exact section
+# name — i.e. it belongs to something else (the real VoIP line) and must
+# not be touched or duplicated.
+main_has_section() {
+	local file="$1" name="$2"
+	[ -f "$file" ] || return 1
+	grep -qE "^\[${name}\]" "$file" 2>/dev/null
+}
+
+reload_asterisk() {
+	command -v asterisk >/dev/null 2>&1 || return 0
+	if is_asterisk_running; then
+		asterisk -rx "core reload" </dev/null >/dev/null 2>&1 || true
+		# PJSIP endpoints/AORs/auths live in res_pjsip's sorcery layer, which
+		# "core reload" does not reliably repopulate for brand-new sections
+		# (as opposed to edits to already-loaded ones) — a newly added
+		# extension stayed unregisterable until Asterisk was fully restarted
+		# without this. "pjsip reload" forces res_pjsip to re-read its
+		# config and recreate sorcery objects from scratch.
+		asterisk -rx "pjsip reload" </dev/null >/dev/null 2>&1 || true
+	else
+		# The upstream asterisk package ships /etc/config/asterisk with
+		# "option enabled '0'" by default; its own init script refuses to
+		# start while that is unset, regardless of emergency_intercom's own
+		# "enabled" UCI option. On a factory-fresh device (never manually
+		# enabled before) this silently left Asterisk never running at all.
+		if [ "$(uci -q get asterisk.general.enabled 2>/dev/null)" != "1" ]; then
+			uci -q set asterisk.general.enabled='1'
+			uci -q commit asterisk
+		fi
+		/etc/init.d/asterisk start </dev/null >/dev/null 2>&1 || true
+	fi
+}
+
+EXT_LIST=""
+EXT_COUNT=0
+EXT_SKIPPED=""
+
+collect_ext() {
+	local sec="$1"
+	local ext name pass en
+	config_get ext "$sec" ext ""
+	config_get name "$sec" name ""
+	config_get pass "$sec" password ""
+	config_get en "$sec" enabled "1"
+
+	[ "$en" = "1" ] || return 0
+	case "$ext" in
+		*[!0-9]*|"") return 0 ;;
+	esac
+	[ -n "$pass" ] || return 0
+
+	# Deduplicate
+	case " $EXT_LIST " in
+		*" $ext "*) return 0 ;;
+	esac
+
+	# Refuse any extension number already used by the main (non-managed)
+	# pjsip.conf — e.g. an operator VoIP line's own endpoints.
+	if main_has_section "$PJSIP_CONF" "$ext"; then
+		case " $EXT_SKIPPED " in
+			*" $ext "*) ;;
+			*) EXT_SKIPPED="${EXT_SKIPPED:+$EXT_SKIPPED }$ext" ;;
+		esac
+		return 0
+	fi
+
+	EXT_LIST="${EXT_LIST:+$EXT_LIST }$ext"
+	EXT_COUNT=$((EXT_COUNT + 1))
+}
+
+write_pjsip_ext() {
+	local sec="$1"
+	local ext name pass clean_name codecs
+	config_get ext "$sec" ext ""
+	config_get name "$sec" name ""
+	config_get pass "$sec" password ""
+
+	# Only emit extensions that survived collect_ext's validation/conflict
+	# check (same EXT_LIST membership both here and in the dialplan writer).
+	case " $EXT_LIST " in
+		*" $ext "*) ;;
+		*) return 0 ;;
+	esac
+
+	clean_name="$(sanitize_name "$name")"
+	[ -n "$clean_name" ] || clean_name="Phone $ext"
+
+	if [ "$VIDEO_PASS" = "1" ]; then
+		codecs="alaw,ulaw,h265,vp9,h264,vp8"
+	else
+		codecs="alaw,ulaw"
+	fi
+
+	cat >> "$TMP_PJSIP" <<EOF
+
+[$ext]
+type=endpoint
+transport=$TRANSPORT_NAME
+context=$CONTEXT_NAME
+message_context=$CONTEXT_NAME-messages
+disallow=all
+allow=$codecs
+auth=$ext-auth
+aors=$ext
+callerid="$clean_name" <$ext>
+media_address=$LAN_IP
+bind_rtp_to_media_address=yes
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+ice_support=no
+dtmf_mode=rfc4733
+trust_id_inbound=yes
+send_pai=yes
+send_rpid=yes
+
+[$ext-auth]
+type=auth
+auth_type=userpass
+username=$ext
+password=$pass
+
+[$ext]
+type=aor
+max_contacts=2
+remove_existing=yes
+qualify_frequency=0
+default_expiration=300
+maximum_expiration=300
+EOF
+}
+
+clear_includes() {
+	{ printf '%s\n; Emergency Intercom disabled.\n' "$MARKER"; } > "$PJSIP_INCLUDE"
+	{ printf '%s\n; Emergency Intercom disabled.\n' "$MARKER"; } > "$EXT_INCLUDE"
+}
+
+cmd_apply() {
+	local enabled sip_port intercom_code echo_code ring_to em_ring_to
+	local ext other targets skipped_json first
+
+	if ! command -v asterisk >/dev/null 2>&1; then
+		printf '{"ok":false,"error":"asterisk binary not found"}\n'
+		return 1
+	fi
+
+	config_load emergency_intercom
+	config_get enabled main enabled "0"
+	config_get sip_port main sip_port "5070"
+	config_get VIDEO_PASS main video_passthrough "1"
+	config_get intercom_code main intercom_code "*97"
+	config_get echo_code main echo_code "*99"
+	config_get ring_to main ring_timeout "35"
+	config_get em_ring_to main emergency_ring_timeout "45"
+
+	case "$sip_port" in *[!0-9]*|"") sip_port="5070" ;; esac
+	case "$ring_to" in *[!0-9]*|"") ring_to="35" ;; esac
+	case "$em_ring_to" in *[!0-9]*|"") em_ring_to="45" ;; esac
+	[ -n "$intercom_code" ] || intercom_code="*97"
+	[ -n "$echo_code" ] || echo_code="*99"
+
+	LAN_IP="$(detect_lan_ip)"
+
+	mkdir -p /etc/asterisk
+
+	if [ "$enabled" != "1" ]; then
+		clear_includes
+		ensure_include "$PJSIP_CONF" "$PJSIP_INCLUDE_NAME"
+		ensure_include "$EXT_CONF" "$EXT_INCLUDE_NAME"
+		reload_asterisk
+		printf '{"ok":true,"enabled":false,"count":0,"lan_ip":"%s","sip_port":%s,"skipped":[]}\n' \
+			"$(json_escape "$LAN_IP")" "$sip_port"
+		return 0
+	fi
+
+	EXT_LIST=""
+	EXT_COUNT=0
+	EXT_SKIPPED=""
+	config_foreach collect_ext extension
+
+	TMP_PJSIP="/tmp/emergency_pjsip.conf.$$"
+	TMP_EXT="/tmp/emergency_extensions.conf.$$"
+
+	cat > "$TMP_PJSIP" <<EOF
+$MARKER
+; Offline Emergency SIP Intercom — standalone PJSIP configuration
+; Router LAN/Media IP: $LAN_IP  SIP Port: $sip_port
+; Uses its own transport + context so it cannot collide with any other
+; Asterisk configuration already present on this system.
+
+[$TRANSPORT_NAME]
+type=transport
+protocol=udp
+bind=0.0.0.0:$sip_port
+allow_reload=yes
+EOF
+
+	config_foreach write_pjsip_ext extension
+
+	cat > "$TMP_EXT" <<EOF
+$MARKER
+; Offline Emergency SIP Intercom — standalone dialplan
+
+[$CONTEXT_NAME]
+; Local Echo self-test ($echo_code)
+exten => $echo_code,1,NoOp(Emergency Intercom Echo Test from \${CALLERID(all)})
+ same => n,Answer()
+ same => n,Echo()
+ same => n,Hangup()
+
+; Dummy origin leg used only by the LuCI "Test Et" button (CLI-originated
+; test call) — answers itself and hangs up, never reached by real phones.
+exten => s,1,NoOp(Emergency Intercom test-call origin leg)
+ same => n,Answer()
+ same => n,Wait(1)
+ same => n,Hangup()
+
+EOF
+
+	# Emergency all-call intercom: exclude caller so each extension rings all others
+	if [ -n "$EXT_LIST" ]; then
+		echo "; Emergency All-Call Intercom ($intercom_code) — rings all other extensions" >> "$TMP_EXT"
+		for ext in $EXT_LIST; do
+			targets=""
+			for other in $EXT_LIST; do
+				[ "$other" = "$ext" ] && continue
+				targets="${targets:+${targets}&}PJSIP/$other"
+			done
+			if [ -n "$targets" ]; then
+				cat >> "$TMP_EXT" <<EOF
+exten => $intercom_code/$ext,1,NoOp(Emergency Intercom ALL-CALL from $ext)
+ same => n,Dial($targets,$em_ring_to,tT)
+ same => n,Hangup()
+EOF
+			fi
+		done
+
+		# Fallback all-call (if caller ID doesn't match a known extension)
+		targets=""
+		for ext in $EXT_LIST; do
+			targets="${targets:+${targets}&}PJSIP/$ext"
+		done
+		cat >> "$TMP_EXT" <<EOF
+exten => $intercom_code,1,NoOp(Emergency Intercom ALL-CALL from \${CALLERID(all)})
+ same => n,Dial($targets,$em_ring_to,tT)
+ same => n,Hangup()
+
+; Direct 1-to-1 extension calls
+EOF
+		for ext in $EXT_LIST; do
+			cat >> "$TMP_EXT" <<EOF
+exten => $ext,1,NoOp(Local intercom call \${CALLERID(num)} -> $ext)
+ same => n,Dial(PJSIP/$ext,$ring_to,tT)
+ same => n,Hangup()
+EOF
+		done
+	fi
+
+	cat >> "$TMP_EXT" <<EOF
+
+[$CONTEXT_NAME-messages]
+; Routes SIP MESSAGE (Linphone chat) between extensions. Without this,
+; an incoming text gets funneled into the voice context above and fails
+; silently (Dial() cannot handle a text pseudo-channel).
+exten => _X.,1,NoOp(Emergency Intercom text message to \${EXTEN})
+ same => n,MessageSend(pjsip:\${EXTEN},\${MESSAGE(from)})
+ same => n,Hangup()
+EOF
+
+	mv "$TMP_PJSIP" "$PJSIP_INCLUDE"
+	mv "$TMP_EXT" "$EXT_INCLUDE"
+	chmod 640 "$PJSIP_INCLUDE" "$EXT_INCLUDE" 2>/dev/null || true
+	chown root:asterisk "$PJSIP_INCLUDE" "$EXT_INCLUDE" 2>/dev/null || true
+
+	ensure_include "$PJSIP_CONF" "$PJSIP_INCLUDE_NAME"
+	ensure_include "$EXT_CONF" "$EXT_INCLUDE_NAME"
+	reload_asterisk
+
+	skipped_json="["
+	first=1
+	for ext in $EXT_SKIPPED; do
+		[ "$first" = "1" ] && first=0 || skipped_json="${skipped_json},"
+		skipped_json="${skipped_json}\"$(json_escape "$ext")\""
+	done
+	skipped_json="${skipped_json}]"
+
+	printf '{"ok":true,"enabled":true,"count":%d,"lan_ip":"%s","sip_port":%s,"skipped":%s}\n' \
+		"$EXT_COUNT" "$(json_escape "$LAN_IP")" "$sip_port" "$skipped_json"
+}
+
+cmd_stop() {
+	uci -q set emergency_intercom.main.enabled='0'
+	uci -q commit emergency_intercom
+	mkdir -p /etc/asterisk
+	clear_includes
+	ensure_include "$PJSIP_CONF" "$PJSIP_INCLUDE_NAME"
+	ensure_include "$EXT_CONF" "$EXT_INCLUDE_NAME"
+	reload_asterisk
+	printf '{"ok":true,"enabled":false}\n'
+}
+
+# Rings every configured extension at once, for testing — exactly like a
+# real phone dialing the Emergency All-Call code, but triggered from the
+# LuCI "Test Et" button via a throwaway CLI-originated Local channel. Never
+# touches config, never restarts anything; only asks the already-running
+# Asterisk to place one call.
+cmd_testcall() {
+	local enabled intercom_code
+
+	command -v asterisk >/dev/null 2>&1 || { printf '{"ok":false,"error":"asterisk binary not found"}\n'; return 1; }
+	is_asterisk_running || { printf '{"ok":false,"error":"asterisk is not running"}\n'; return 1; }
+
+	config_load emergency_intercom
+	config_get enabled main enabled "0"
+	config_get intercom_code main intercom_code "*97"
+	[ -n "$intercom_code" ] || intercom_code="*97"
+
+	if [ "$enabled" != "1" ]; then
+		printf '{"ok":false,"error":"emergency intercom is disabled"}\n'
+		return 1
+	fi
+
+	EXT_LIST=""
+	EXT_COUNT=0
+	EXT_SKIPPED=""
+	config_foreach collect_ext extension
+
+	if [ -z "$EXT_LIST" ]; then
+		printf '{"ok":false,"error":"no extensions configured"}\n'
+		return 1
+	fi
+
+	asterisk -rx "channel originate Local/s@$CONTEXT_NAME extension $intercom_code@$CONTEXT_NAME" </dev/null >/dev/null 2>&1
+
+	printf '{"ok":true,"count":%d}\n' "$EXT_COUNT"
+}
+
+case "$1" in
+	status)   cmd_status ;;
+	apply)    cmd_apply ;;
+	stop)     cmd_stop ;;
+	testcall) cmd_testcall ;;
+	*)
+		printf '{"ok":false,"error":"usage: %s {status|apply|stop|testcall}"}\n' "$0"
+		exit 1
+		;;
+esac

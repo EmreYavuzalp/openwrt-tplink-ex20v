@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+board=$(board_name)
+
+case "$board" in
+tplink,ex20v)
+	ucidef_set_led_netdev "lan3" "LAN3" "mt7530-0:09:green:lan" "lan3" "link tx rx"
+	ucidef_set_led_netdev "lan3_act" "LAN3-ACT" "mt7530-0:09:green:activity" "lan3" "link tx rx"
+	ucidef_set_led_netdev "lan2" "LAN2" "mt7530-0:0a:green:lan" "lan2" "link tx rx"
+	ucidef_set_led_netdev "lan2_act" "LAN2-ACT" "mt7530-0:0a:green:activity" "lan2" "link tx rx"
+	ucidef_set_led_netdev "lan1" "LAN1" "mt7530-0:0b:green:lan" "lan1" "link tx rx"
+	ucidef_set_led_netdev "lan1_act" "LAN1-ACT" "mt7530-0:0b:green:activity" "lan1" "link tx rx"
+	ucidef_set_led_netdev "wan_phy" "WAN" "mt7530-0:0c:green:wan" "wan" "link tx rx"
+	ucidef_set_led_netdev "wan_act" "WAN-ACT" "mt7530-0:0c:green:activity" "wan" "link tx rx"
+	;;
+esac
+
+board_config_flush
+
+exit 0

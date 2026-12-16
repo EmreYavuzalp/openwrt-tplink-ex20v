@@ -1,0 +1,185 @@
+diff -ruN a/econet_eth.c b/econet_eth.c
+--- a/econet_eth.c	2026-12-05 20:29:56.675354363 +0300
++++ b/econet_eth.c	2026-12-05 20:30:25.565806082 +0300
+@@ -141,18 +141,33 @@
+ 
+ struct net_device *en75_get_port(struct en75_eth *eth, enum etx_fport sport)
+ {
+-	struct en75_eth_pvt *ep = (struct en75_eth_pvt *) eth;
++	struct en75_eth_pvt *ep = (struct en75_eth_pvt *)eth;
+ 
+-	if (sport == ETX_FPORT_GDM2) {
++	switch ((int)sport) {
++	case ETX_FPORT_QDMA0_CPU:
++	case ETX_FPORT_GDM1:
++	case ETX_FPORT_QDMA0_HWF:
++		return ep->ports[0];
++	case ETX_FPORT_GDM2:
++	case ETX_FPORT_QDMA1_CPU:
++	case ETX_FPORT_QDMA1_HWF:
+ 		return ep->ports[1];
+-	} else {
+-		/* With GDM special tag on, 8 + switch port belongs to GDM1. */
+-		if (sport != ETX_FPORT_GDM1 &&
+-		    !(ep->ports[0] && netdev_uses_dsa(ep->ports[0]) &&
+-		      sport >= 8))
+-			dev_info_ratelimited(eth->dev,
+-					     "rx: on unexpected fport %d\n",
+-					     sport);
++	case 8 ... 15:
++		/*
++		 * With GDM special-tag enabled on a DSA conduit (stag_en = 1),
++		 * the EN751221/EN7528 hardware encodes the ingress MT7530
++		 * switch port as sport = 8 + port (observed 9..12 on live
++		 * Archer C5v and EX20v hardware).
++		 */
++		if (ep->ports[0] && netdev_uses_dsa(ep->ports[0]))
++			return ep->ports[0];
++		fallthrough;
++	case ETX_FPORT_PPE:
++	case ETX_FPORT_DROP:
++	default:
++		dev_info_ratelimited(eth->dev,
++				     "rx: on unexpected fport %d\n",
++				     sport);
+ 		return ep->ports[0];
+ 	}
+ }
+@@ -273,6 +288,14 @@
+ 	if (!eth)
+ 		return;
+ 
++	/*
++	 * Tear down debugfs first so no concurrent reader can query QDMA or
++	 * PPE state after those objects are destroyed.
++	 */
++	if (eth->ppe)
++		eth->ppe->debugfs = NULL;
++	en75_debugfs_exit(eth->debug);
++
+ 	en75_wed_exit();
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+@@ -288,8 +311,6 @@
+ 
+ 	en75_ppe_stop(eth->ppe);
+ 
+-	en75_debugfs_exit(eth->debug);
+-
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
+diff -ruN a/econet_foe.c b/econet_foe.c
+--- a/econet_foe.c	2026-12-05 20:29:56.675354363 +0300
++++ b/econet_foe.c	2026-12-05 20:30:25.597804366 +0300
+@@ -30,15 +30,31 @@
+ }
+ 
+ /*
+- * The rewritten L2 header lives at a type-dependent offset: the IPv6/dslite/
+- * 6rd entries share the larger ipv6 body, and the IPv4 NAT/route entries use
+- * the ipv4 body.
++ * The rewritten L2 header, ib2, and udf words live at type-dependent offsets:
++ * the IPv4 NAT/route/bridge entries use the ipv4 body, while DS-Lite and IPv6
++ * entries use the larger ipv6 body.
+  */
+-static struct en75_foe_mac_info *en75_foe_entry_l2(struct en75_foe_entry *entry)
++static bool en75_foe_type_uses_ipv6_layout(int type)
+ {
+-	int type = en75_get_ib1_pkt_type(entry->ib1);
++	switch (type) {
++	case EN75_PPE_PKT_TYPE_IPV4_HNAPT:
++	case EN75_PPE_PKT_TYPE_IPV4_ROUTE:
++	case EN75_PPE_PKT_TYPE_BRIDGE:
++		return false;
++	case EN75_PPE_PKT_TYPE_IPV4_DSLITE:
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T:
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T:
++	case EN75_PPE_PKT_TYPE_IPV6_6RD:
++		return true;
++	default:
++		WARN_ON_ONCE(1);
++		return false;
++	}
++}
+ 
+-	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE)
++static struct en75_foe_mac_info *en75_foe_entry_l2(struct en75_foe_entry *entry)
++{
++	if (en75_foe_type_uses_ipv6_layout(en75_get_ib1_pkt_type(entry->ib1)))
+ 		return &entry->ipv6.l2;
+ 
+ 	return &entry->ipv4.l2;
+@@ -46,9 +62,7 @@
+ 
+ static u32 *en75_foe_entry_ib2(struct en75_foe_entry *entry)
+ {
+-	int type = en75_get_ib1_pkt_type(entry->ib1);
+-
+-	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE)
++	if (en75_foe_type_uses_ipv6_layout(en75_get_ib1_pkt_type(entry->ib1)))
+ 		return &entry->ipv6.ib2;
+ 
+ 	return &entry->ipv4.ib2;
+@@ -56,9 +70,7 @@
+ 
+ static u32 *en75_foe_entry_udf(struct en75_foe_entry *entry)
+ {
+-	int type = en75_get_ib1_pkt_type(entry->ib1);
+-
+-	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE)
++	if (en75_foe_type_uses_ipv6_layout(en75_get_ib1_pkt_type(entry->ib1)))
+ 		return &entry->ipv6.udf;
+ 
+ 	return &entry->ipv4.udf_tsid;
+@@ -105,7 +117,7 @@
+ 	if (type == EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T)
+ 		entry->ipv6.ports = ports_pad;
+ 
+-	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE) {
++	if (en75_foe_type_uses_ipv6_layout(type)) {
+ 		entry->ipv6.ib2 = val;
+ 		l2 = &entry->ipv6.l2;
+ 	} else {
+@@ -149,7 +161,9 @@
+  *          tuple. The rewrite tuple only exists for HNAPT entries.
+  *
+  * Addresses and ports are passed in network byte order and stored in host
+- * order, as the hardware expects. Route entries store only the addresses.
++ * order here; __en75_ppe_foe_commit() converts every 32-bit word to the
++ * little-endian layout expected by the hardware table. Route entries store
++ * only the addresses.
+  */
+ int en75_foe_entry_set_ipv4_tuple(struct en75_foe_entry *entry, bool egress,
+ 				  __be32 src_addr, __be16 src_port,
+diff -ruN a/econet_port.c b/econet_port.c
+--- a/econet_port.c	2026-12-05 20:29:56.675354363 +0300
++++ b/econet_port.c	2026-12-05 20:30:25.633802437 +0300
+@@ -173,11 +173,11 @@
+ 	set_gdm_fwd_cfg_default_fport(&fc, ETX_FPORT_PPE);
+ 	en75_wreg(fc, &port->regs->fwd_cfg);
+ 
+-	netdev_info(dev, "PPE GDM fwd_cfg: old=%08x new=%08x mymac=%u bcast=%u mcast=%u default=%u\n",
+-		    old, fc.word, get_gdm_fwd_cfg_mymac_fport(&fc),
+-		    get_gdm_fwd_cfg_bcast_fport(&fc),
+-		    get_gdm_fwd_cfg_mcast_fport(&fc),
+-		    get_gdm_fwd_cfg_default_fport(&fc));
++	netdev_dbg(dev, "PPE GDM fwd_cfg: old=%08x new=%08x mymac=%u bcast=%u mcast=%u default=%u\n",
++		   old, fc.word, get_gdm_fwd_cfg_mymac_fport(&fc),
++		   get_gdm_fwd_cfg_bcast_fport(&fc),
++		   get_gdm_fwd_cfg_mcast_fport(&fc),
++		   get_gdm_fwd_cfg_default_fport(&fc));
+ }
+ 
+ static int en75_dev_init(struct net_device *dev)
+@@ -234,8 +234,8 @@
+ 		set_gdm_vlan_ttx(&gvl, true);
+ 		en75_wreg(gvl, &port->regs->vlan);
+ 		en75_wreg(1U, &port->regs->stag_en);
+-		netdev_info(dev, "special tag: fwd_cfg %08x vlan %08x stag_en %08x\n",
+-			    fc.word, gvl.word, en75_rreg(&port->regs->stag_en));
++		netdev_dbg(dev, "special tag: fwd_cfg %08x vlan %08x stag_en %08x\n",
++			   fc.word, gvl.word, en75_rreg(&port->regs->stag_en));
+ 	}
+ 
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);

@@ -1,0 +1,154 @@
+#!/bin/sh
+# Recover the PPPoE username/password stored in your own ISP modem.
+#
+# The EX20v acts as a rogue PPPoE access concentrator that forces PAP, so the
+# modem sends its credentials in cleartext. Connect the ISP modem's WAN/uplink
+# port to the EX20v WAN port (port 4), then start recovery. Only for lines you
+# own or are authorised to recover.
+#
+# Harvest runs on a PRIVATE vlan netdev (hcap<vid>) built from the selected ISP
+# interface (Superonline=eth0.2 untagged->hcap2, Türk Telekom=eth0.35 VID35->
+# hcap35), so netifd's wan on the same VID can't tear it down / race with us.
+# Credentials are read back from the tcpdump pcap (reliable PAP decode).
+#
+# Subcommands:
+#   start [iface]        start capture (iface default eth0.2)
+#   stop                 stop and bring the normal WAN back up
+#   status               "running" / "stopped"
+#   creds                captured "user<TAB>pass" (empty until captured)
+#   provision U P [dev]  set WAN to PPPoE on dev (default eth0.2) with U/P
+#   watch [iface]        interactive: start + print credentials as they arrive
+
+# LuCI fs.exec (rpcd) runs us with a minimal PATH that lacks /sbin, so ifdown/
+# ifup silently fail and the WAN vlan never frees up. Force a full PATH.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+if [ -z "$IFACE" ]; then
+	if [ -d /sys/class/net/wan ]; then
+		IFACE="wan"
+	else
+		IFACE="eth0.2"
+	fi
+fi
+OPTS=/etc/ppp/superonline-recover-options
+LOG=/tmp/superonline-recover.log
+PCAP=/tmp/superonline-recover.pcap
+PIDF=/tmp/superonline-recover.pid
+
+# Private harvest netdev for a <parent>.<vid> selection (no vlan -> use as-is).
+_hcap() {
+	case "$1" in
+		*.*) echo "hcap${1##*.}" ;;
+		*)   echo "$1" ;;
+	esac
+}
+
+_parent() {
+	case "$1" in
+		*.*) echo "${1%%.*}" ;;
+		*)   echo "$1" ;;
+	esac
+}
+
+_start() {
+	command -v pppoe-server >/dev/null 2>&1 || { echo "pppoe-server yok (rp-pppoe-server eksik)"; return 1; }
+	_stop >/dev/null 2>&1
+	: > "$LOG"; rm -f "$PCAP"
+
+	hc=$(_hcap "$IFACE")
+	parent=$(_parent "$IFACE")
+	ifdown wan 2>/dev/null
+	# ifdown is asynchronous in netifd; wait briefly so netifd finishes
+	# tearing down wan before we bring the parent/VLAN capture link up.
+	sleep 1
+	ip link set eth0 up 2>/dev/null
+	ip link set "$parent" up 2>/dev/null
+	if [ "$hc" != "$IFACE" ]; then
+		ip link del "$hc" 2>/dev/null
+		ip link add link "$parent" name "$hc" type vlan id "${IFACE##*.}" 2>/dev/null
+		ip link set "$parent" up 2>/dev/null
+	fi
+	ip link set "$hc" up 2>/dev/null
+
+	pppoe-server -F -k -I "$hc" -L 10.10.10.1 -R 10.10.10.2 -N 10 -O "$OPTS" >/dev/null 2>&1 &
+	srv=$!
+	echo "$srv" > "$PIDF"
+	if command -v tcpdump >/dev/null 2>&1; then
+		tcpdump -i "$hc" -s0 -U -w "$PCAP" 'ether proto 0x8863 or ether proto 0x8864' >/dev/null 2>&1 &
+		echo $! >> "$PIDF"
+	fi
+
+	sleep 1
+	if kill -0 "$srv" 2>/dev/null; then
+		echo "started"
+	else
+		echo "start-failed ($hc)"
+		return 1
+	fi
+}
+
+_stop() {
+	if [ -f "$PIDF" ]; then
+		for x in $(cat "$PIDF"); do
+			case "$x" in [0-9]*) kill "$x" 2>/dev/null ;; esac
+		done
+		rm -f "$PIDF"
+	fi
+	killall pppoe-server 2>/dev/null
+	ip link del hcap2 2>/dev/null
+	ip link del hcap35 2>/dev/null
+	ifup wan 2>/dev/null
+	echo "stopped"
+}
+
+_status() {
+	if [ -f "$PIDF" ] && kill -0 $(head -n1 "$PIDF" 2>/dev/null) 2>/dev/null; then
+		echo "running"
+	else
+		echo "stopped"
+	fi
+}
+
+# tcpdump decodes the PAP Auth-Req as:  ... Peer <user>, Name <pass>
+_creds() {
+	[ -f "$PCAP" ] || return 0
+	command -v tcpdump >/dev/null 2>&1 || return 0
+	line=$(tcpdump -r "$PCAP" -nn -vvv 2>/dev/null | grep 'PAP, Auth-Req' | tail -n1)
+	[ -n "$line" ] || return 0
+	u=$(printf '%s\n' "$line" | sed -n 's/.*Peer \(.*\), Name .*/\1/p')
+	p=$(printf '%s\n' "$line" | sed -n 's/.*, Name \(.*\)$/\1/p')
+	[ -n "$u$p" ] && printf '%s\t%s\n' "$u" "$p"
+}
+
+_provision() {
+	u="$1"; p="$2"; dev="${3:-$IFACE}"
+	[ -n "$u" ] || { echo "kullanici adi bos"; return 1; }
+	_stop >/dev/null 2>&1
+	uci set network.wan.device="$dev"
+	uci set network.wan.proto='pppoe'
+	uci set network.wan.username="$u"
+	uci set network.wan.password="$p"
+	uci -q delete network.wan.macaddr
+	uci commit network
+	ifup wan 2>/dev/null
+	echo "provisioned"
+}
+
+case "$1" in
+	start)      [ -n "$2" ] && IFACE="$2"; _start ;;
+	stop)       _stop ;;
+	status)     _status ;;
+	creds)      _creds ;;
+	provision)  _provision "$2" "$3" "$4" ;;
+	""|watch)
+		[ -n "$2" ] && IFACE="$2"; _start
+		echo "ISP modeminin WAN portunu EX20v PORT 4'e tak. Ctrl-C ile cik."
+		trap '_stop; exit 0' INT TERM
+		while :; do
+			c=$(_creds)
+			[ -n "$c" ] && echo ">>> YAKALANDI  kullanici<TAB>sifre: $c"
+			sleep 3
+		done
+		;;
+	*) echo "kullanim: $0 {start|stop|status|creds|provision U P [dev]|watch} [iface]" ;;
+esac

@@ -1,0 +1,157 @@
+#!/bin/sh /etc/rc.common
+# EX20v: apply the saved carrier-IPTV bridge choice (Tivibu VLAN 55 /
+# Superonline VLAN 103 on one LAN socket) -- at boot, and on demand
+# from LuCI right after the customer changes it.
+#
+# - VLAN-split mode (econet-eth / int-gsw): writes "<lan> <vid>" directly
+#   to /sys/kernel/debug/econet_ex20v/iptv (hardware GSW bridge).
+# - DSA mode (mt7530-mmio, lan1..lan3 + wan): manages native netifd UCI
+#   sections in /etc/config/network (removes the selected LAN port from
+#   br-lan, creates 802.1Q wan.<vid> + bridge br-iptv + proto 'none'
+#   interface 'iptv', then reloads netifd without dropping PPPoE WAN).
+
+START=95
+STOP=10
+
+IPTV_SYSFS=/sys/kernel/debug/econet_ex20v/iptv
+
+find_brlan_sec() {
+	local s name
+	for s in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=device$/\1/p"); do
+		name="$(uci -q get "network.$s.name")"
+		if [ "$name" = "br-lan" ]; then
+			echo "$s"
+			return 0
+		fi
+	done
+	return 1
+}
+
+apply_ex20v_iptv_dsa() {
+	local lan="$1" vid="$2" brlan p want_lan_ports=""
+	local cur_ports cur_iptv_dev cur_iptv_br_ports cur_iptv_vid
+
+	brlan="$(find_brlan_sec)" || return 0
+
+	# Normalize invalid combinations to disabled (0)
+	case "$lan" in
+		1|2|3)
+			case "$vid" in
+				55|103) ;;
+				*) lan=0; vid=0 ;;
+			esac
+			;;
+		*)
+			lan=0; vid=0
+			;;
+	esac
+
+	for p in 1 2 3; do
+		[ "$p" = "$lan" ] && continue
+		want_lan_ports="${want_lan_ports:+$want_lan_ports }lan${p}"
+	done
+
+	cur_ports="$(uci -q get "network.${brlan}.ports")"
+	cur_iptv_dev="$(uci -q get network.iptv.device)"
+	cur_iptv_br_ports="$(uci -q get network.iptv_br.ports)"
+	cur_iptv_vid="$(uci -q get network.iptv_vlan.vid)"
+
+	# Clean any legacy manual ip-link interfaces from older non-UCI runs
+	if [ -d /sys/class/net/iptv55 ] || [ -d /sys/class/net/iptv103 ]; then
+		[ -z "$cur_iptv_dev" ] && ip link del br-iptv 2>/dev/null || true
+		ip link del iptv55 2>/dev/null || true
+		ip link del iptv103 2>/dev/null || true
+	fi
+
+	if [ "$lan" = "0" ]; then
+		if [ "$cur_ports" = "$want_lan_ports" ] && \
+		   [ -z "$cur_iptv_dev" ] && \
+		   [ -z "$(uci -q get network.iptv_br)" ] && \
+		   [ -z "$(uci -q get network.iptv_vlan)" ] && \
+		   [ ! -d /sys/class/net/br-iptv ]; then
+			return 0
+		fi
+
+		uci -q delete network.iptv
+		uci -q delete network.iptv_br
+		uci -q delete network.iptv_vlan
+		uci -q delete "network.${brlan}.ports"
+		for p in $want_lan_ports; do
+			uci add_list "network.${brlan}.ports=$p"
+		done
+		uci commit network
+		ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1
+		return 0
+	fi
+
+	if [ "$cur_ports" = "$want_lan_ports" ] && \
+	   [ "$cur_iptv_dev" = "br-iptv" ] && \
+	   [ "$cur_iptv_br_ports" = "wan.${vid} lan${lan}" ] && \
+	   [ "$cur_iptv_vid" = "$vid" ] && \
+	   [ -d /sys/class/net/br-iptv ]; then
+		return 0
+	fi
+
+	uci -q delete "network.${brlan}.ports"
+	for p in $want_lan_ports; do
+		uci add_list "network.${brlan}.ports=$p"
+	done
+
+	uci -q delete network.iptv_vlan
+	uci set network.iptv_vlan='device'
+	uci set network.iptv_vlan.type='8021q'
+	uci set network.iptv_vlan.ifname='wan'
+	uci set network.iptv_vlan.vid="$vid"
+	uci set network.iptv_vlan.name="wan.${vid}"
+
+	uci -q delete network.iptv_br
+	uci set network.iptv_br='device'
+	uci set network.iptv_br.type='bridge'
+	uci set network.iptv_br.name='br-iptv'
+	uci set network.iptv_br.igmp_snooping='0'
+	uci add_list network.iptv_br.ports="wan.${vid}"
+	uci add_list network.iptv_br.ports="lan${lan}"
+
+	uci -q delete network.iptv
+	uci set network.iptv='interface'
+	uci set network.iptv.proto='none'
+	uci set network.iptv.device='br-iptv'
+
+	uci commit network
+	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1
+}
+
+apply_ex20v_iptv() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "tplink,ex20v" ] || return 0
+
+	local lan vid
+	lan="$(uci -q get ex20v_iptv.main.lan)"
+	vid="$(uci -q get ex20v_iptv.main.vid)"
+	lan="${lan:-0}"
+	vid="${vid:-0}"
+
+	if [ -w "$IPTV_SYSFS" ]; then
+		if [ "$lan" = 0 ]; then
+			echo 0 > "$IPTV_SYSFS" 2>/dev/null
+		else
+			echo "$lan $vid" > "$IPTV_SYSFS" 2>/dev/null
+		fi
+		return 0
+	fi
+
+	if [ -d /sys/class/net/wan ] && [ -d /sys/class/net/lan1 ]; then
+		apply_ex20v_iptv_dsa "$lan" "$vid"
+	fi
+}
+
+start() {
+	apply_ex20v_iptv
+}
+
+boot() {
+	apply_ex20v_iptv
+}
+
+stop() {
+	:
+}

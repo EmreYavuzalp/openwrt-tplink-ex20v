@@ -1,0 +1,679 @@
+diff -ruN a/econet_eth.c b/econet_eth.c
+--- a/econet_eth.c	2026-12-05 17:54:51.800022820 +0300
++++ b/econet_eth.c	2026-12-05 17:54:51.808022383 +0300
+@@ -275,20 +275,20 @@
+ 
+ 	en75_wed_exit();
+ 
+-	en75_ppe_stop(eth->ppe);
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		if (!eth->ports[i])
++			continue;
+ 
+-	en75_debugfs_exit(eth->debug);
++		unregister_netdev(eth->ports[i]);
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
+ 		if (eth->qdma[i])
+ 			en75_qdma_destroy(eth->qdma[i]);
+ 
+-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+-		if (!eth->ports[i])
+-			continue;
++	en75_ppe_stop(eth->ppe);
+ 
+-		unregister_netdev(eth->ports[i]);
+-	}
++	en75_debugfs_exit(eth->debug);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ }
+@@ -408,11 +408,19 @@
+ 			 eth->ppe);
+ 		eth->ppe = NULL;
+ 	} else {
+-		en75_ppe_start(eth->ppe);
+-		for (i = 0; i < ARRAY_SIZE(eth->ports); i++)
+-			if (eth->ports[i])
+-				en75_port_enable_ppe_fwd(eth->ports[i],
+-							 eth->ppe);
++		err = en75_ppe_start(eth->ppe);
++		if (err) {
++			dev_warn(&pdev->dev,
++				 "PPE start failed (%d), offload disabled\n",
++				 err);
++			en75_ppe_stop(eth->ppe);
++			eth->ppe = NULL;
++		} else {
++			for (i = 0; i < ARRAY_SIZE(eth->ports); i++)
++				if (eth->ports[i])
++					en75_port_enable_ppe_fwd(eth->ports[i],
++								 eth->ppe);
++		}
+ 	}
+ 
+ 	for (i = 0; ; i++) {
+diff -ruN a/econet_ppe.c b/econet_ppe.c
+--- a/econet_ppe.c	2026-12-05 17:54:51.800022820 +0300
++++ b/econet_ppe.c	2026-12-05 17:54:51.808022383 +0300
+@@ -130,6 +130,7 @@
+ {
+ 	struct device *dev = eth->dev;
+ 	struct en75_ppe *ppe;
++	int err;
+ 
+ 	ppe = devm_kzalloc(dev, sizeof(*ppe), GFP_KERNEL);
+ 	if (!ppe)
+@@ -142,26 +143,36 @@
+ 	ppe->foe = dmam_alloc_coherent(dev,
+ 				       EN75_PPE_ENTRIES * sizeof(*ppe->foe),
+ 				       &ppe->foe_phys, GFP_KERNEL);
+-	if (!ppe->foe)
++	if (!ppe->foe) {
++		devm_kfree(dev, ppe);
+ 		return ERR_PTR(-ENOMEM);
++	}
+ 
+ 	ppe->test_hash = ~0u;
+ 	spin_lock_init(&ppe->foe_lock);
+ 	mutex_init(&ppe->offload_mutex);
+ 	en75_ppe_debugfs_init(ppe, debugfs_root);
+ 
+-	if (en75_ppe_offload_init(ppe))
+-		dev_warn(dev, "flow offload table init failed\n");
++	err = en75_ppe_offload_init(ppe);
++	if (err) {
++		debugfs_remove_recursive(ppe->debugfs);
++		ppe->debugfs = NULL;
++		dmam_free_coherent(dev, EN75_PPE_ENTRIES * sizeof(*ppe->foe),
++				   ppe->foe, ppe->foe_phys);
++		devm_kfree(dev, ppe);
++		return ERR_PTR(err);
++	}
+ 
+ 	return ppe;
+ }
+ 
+-void en75_ppe_start(struct en75_ppe *ppe)
++int en75_ppe_start(struct en75_ppe *ppe)
+ {
+ 	u32 val;
++	int ret;
+ 
+ 	if (IS_ERR_OR_NULL(ppe))
+-		return;
++		return -ENODEV;
+ 
+ 	/* Point the engine at the (zeroed) FOE table. */
+ 	ppe_w32(ppe, EN75_PPE_TB_BASE, ppe->foe_phys);
+@@ -255,13 +266,21 @@
+ 	ppe_w32(ppe, EN75_PPE_VPM_TPID, ETH_P_8021Q);
+ 	ppe_w32(ppe, EN75_PPE_DEFAULT_CPU_PORT, 0x500);
+ 
+-	ppe_wait_busy(ppe);
++	ret = ppe_wait_busy(ppe);
++	if (ret) {
++		ppe_w32(ppe, EN75_PPE_CACHE_EN,
++			ppe_r32(ppe, EN75_PPE_CACHE_EN) & ~EN75_PPE_CACHE_EN_EBL);
++		ppe_w32(ppe, EN75_PPE_GLO_CFG, 0);
++		return ret;
++	}
+ 
+ 	dev_info(ppe->dev,
+ 		 "PPE enabled: %u FOE entries @ %pad, GLO_CFG=%#x TB_CFG=%#x\n",
+ 		 EN75_PPE_ENTRIES, &ppe->foe_phys,
+ 		 ppe_r32(ppe, EN75_PPE_GLO_CFG),
+ 		 ppe_r32(ppe, EN75_PPE_TB_CFG));
++
++	return 0;
+ }
+ 
+ void en75_ppe_stop(struct en75_ppe *ppe)
+diff -ruN a/econet_ppe_debug.c b/econet_ppe_debug.c
+--- a/econet_ppe_debug.c	2026-12-05 17:54:51.800022820 +0300
++++ b/econet_ppe_debug.c	2026-12-05 17:54:51.808022383 +0300
+@@ -200,6 +200,7 @@
+ 	static const u8 dmac[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 0x02 };
+ 	struct en75_ppe *ppe = file->private_data;
+ 	struct en75_foe_entry e;
++	unsigned long flags;
+ 	char buf[4] = {};
+ 	u32 hash;
+ 
+@@ -207,10 +208,14 @@
+ 		return -EFAULT;
+ 
+ 	if (buf[0] == '0') {
++		spin_lock_irqsave(&ppe->foe_lock, flags);
+ 		if (ppe->test_hash != ~0u) {
+-			en75_ppe_foe_clear(ppe, ppe->test_hash);
++			if (en75_ppe_slot_owned(ppe, ppe->test_hash,
++						&ppe->test_foe))
++				__en75_ppe_foe_clear(ppe, ppe->test_hash);
+ 			ppe->test_hash = ~0u;
+ 		}
++		spin_unlock_irqrestore(&ppe->foe_lock, flags);
+ 		return len;
+ 	}
+ 
+@@ -226,8 +231,15 @@
+ 	e.ib1 |= EN75_FOE_IB1_STATIC;
+ 
+ 	hash = en75_foe_entry_hash(&e);
+-	en75_ppe_foe_commit(ppe, hash, &e);
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	if (ppe->test_hash != hash && !en75_ppe_slot_reusable(ppe, hash)) {
++		spin_unlock_irqrestore(&ppe->foe_lock, flags);
++		return -EBUSY;
++	}
++	__en75_ppe_foe_commit(ppe, hash, &e);
+ 	ppe->test_hash = hash;
++	ppe->test_foe = e;
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
+ 
+ 	dev_info(ppe->dev, "test_bind: static HNAPT entry committed at hash %u\n",
+ 		 hash);
+diff -ruN a/econet_ppe.h b/econet_ppe.h
+--- a/econet_ppe.h	2026-12-05 17:54:51.804022602 +0300
++++ b/econet_ppe.h	2026-12-05 17:54:51.808022383 +0300
+@@ -184,6 +184,7 @@
+ 	struct dentry		*debugfs;
+ 	/* hash slot of the debug test-bind entry, or ~0u if none. */
+ 	u32			test_hash;
++	struct en75_foe_entry	test_foe;
+ 	/* slot selected by debugfs foe_slot write. */
+ 	u32			debug_slot;
+ 	/* serialises TC flow offload replace/destroy/stats commands. */
+@@ -221,11 +222,16 @@
+ 			       struct dentry *debugfs_root);
+ 
+ /** en75_ppe_start() - program the registers and enable the engine. */
+-void en75_ppe_start(struct en75_ppe *ppe);
++int en75_ppe_start(struct en75_ppe *ppe);
+ 
+ /** en75_ppe_stop() - disable the engine (safe to call before module unload). */
+ void en75_ppe_stop(struct en75_ppe *ppe);
+ 
++/* FOE slot state/ownership helpers (econet_ppe_offload.c). */
++bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i);
++bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
++			 const struct en75_foe_entry *want);
++
+ /* econet_ppe_debug.c: econet_eth/ppe/{foe,foe_slot,test_bind} debugfs files. */
+ void en75_ppe_debugfs_init(struct en75_ppe *ppe, struct dentry *parent);
+ 
+@@ -272,6 +278,6 @@
+  */
+ struct sk_buff;
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+-				u32 hw_slot);
++				u32 hw_slot, bool has_dsa_tag);
+ 
+ #endif /* ECONET_PPE_H */
+diff -ruN a/econet_ppe_offload.c b/econet_ppe_offload.c
+--- a/econet_ppe_offload.c	2026-12-05 17:54:51.800022820 +0300
++++ b/econet_ppe_offload.c	2026-12-05 17:56:30.486625258 +0300
+@@ -211,34 +211,37 @@
+ 
+ 	if (skb->len < ETH_HLEN)
+ 		return;
+-	proto = ((const struct ethhdr *)data)->h_proto;
++	proto = get_unaligned((const __be16 *)(data + offsetof(struct ethhdr, h_proto)));
+ 
+-	/* Behind a DSA switch the 4-byte MTK tag sits where the EtherType
+-	 * would be; the real EtherType follows it. */
++	/*
++	 * Behind a DSA switch the 4-byte MTK tag sits where the EtherType
++	 * would be; the real EtherType follows it.
++	 */
+ 	if (mtk_tag) {
+ 		if (skb->len < ETH_HLEN + 4)
+ 			return;
+-		proto = *(const __be16 *)(data + ETH_HLEN + 2);
++		proto = get_unaligned((const __be16 *)(data + ETH_HLEN + 2));
+ 		l2 += 4;
+ 	}
+ 	while (proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) {
+ 		if (skb->len < l2 + VLAN_HLEN)
+ 			return;
+-		proto = *(const __be16 *)(data + l2 + 2);
++		proto = get_unaligned((const __be16 *)(data + l2 + 2));
+ 		l2 += VLAN_HLEN;
+ 	}
+ 
+-	/* PPPoE session frames (WAN side): a 6-byte session header followed by a
+-	 * 2-byte PPP protocol id, then the inner IP packet. The engine parses
+-	 * these and learns the inner 5-tuple, so the staged reply-direction entry
+-	 * is keyed on the *decapsulated* tuple. Without this the download (reply)
+-	 * direction never matches and never binds, which is the bulk of traffic. */
++	/*
++	 * PPPoE session frames (WAN side): a 6-byte session header followed by
++	 * a 2-byte PPP protocol id, then the inner IP packet. The engine parses
++	 * these and learns the inner 5-tuple, so the staged reply-direction
++	 * entry is keyed on the decapsulated tuple.
++	 */
+ 	if (proto == htons(ETH_P_PPP_SES)) {
+ 		__be16 ppp;
+ 
+ 		if (skb->len < l2 + 8)
+ 			return;
+-		ppp = *(const __be16 *)(data + l2 + 6);
++		ppp = get_unaligned((const __be16 *)(data + l2 + 6));
+ 		l2 += 8;
+ 		if (ppp == htons(0x0021))		/* PPP_IP */
+ 			proto = htons(ETH_P_IP);
+@@ -249,40 +252,40 @@
+ 	}
+ 
+ 	if (proto == htons(ETH_P_IP)) {
+-		const struct iphdr *iph = (const struct iphdr *)(data + l2);
+-		const __be16 *ports;
++		const u8 *ip = data + l2;
+ 		unsigned int ihl;
++		u8 ip_proto;
+ 
+-		if (skb->len < l2 + sizeof(*iph))
++		if (skb->len < l2 + sizeof(struct iphdr))
+ 			return;
+-		ihl = iph->ihl * 4;
+-		if (ihl < sizeof(*iph) || skb->len < l2 + ihl + 4)
++		ihl = (ip[0] & 0x0f) * 4;
++		if (ihl < sizeof(struct iphdr) || skb->len < l2 + ihl + 4)
+ 			return;
+-		if (iph->protocol != IPPROTO_TCP &&
+-		    iph->protocol != IPPROTO_UDP)
++		ip_proto = ip[offsetof(struct iphdr, protocol)];
++		if (ip_proto != IPPROTO_TCP && ip_proto != IPPROTO_UDP)
+ 			return;
+-		ports = (const __be16 *)((const u8 *)iph + ihl);
+-		t->l4proto = iph->protocol;
+-		t->src[0] = iph->saddr;
+-		t->dst[0] = iph->daddr;
+-		t->sport = ports[0];
+-		t->dport = ports[1];
++		t->l4proto = ip_proto;
++		memcpy(&t->src[0], ip + offsetof(struct iphdr, saddr), 4);
++		memcpy(&t->dst[0], ip + offsetof(struct iphdr, daddr), 4);
++		memcpy(&t->sport, ip + ihl, 2);
++		memcpy(&t->dport, ip + ihl + 2, 2);
+ 	} else if (proto == htons(ETH_P_IPV6)) {
+-		const struct ipv6hdr *ip6 =
+-			(const struct ipv6hdr *)(data + l2);
+-		const __be16 *ports = (const __be16 *)(ip6 + 1);
++		const u8 *ip6 = data + l2;
++		u8 nexthdr;
+ 
+-		if (skb->len < l2 + sizeof(*ip6) + 4)
++		if (skb->len < l2 + sizeof(struct ipv6hdr) + 4)
+ 			return;
+-		if (ip6->nexthdr != IPPROTO_TCP &&
+-		    ip6->nexthdr != IPPROTO_UDP)
++		nexthdr = ip6[offsetof(struct ipv6hdr, nexthdr)];
++		if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP)
+ 			return;
+ 		t->is_v6 = 1;
+-		t->l4proto = ip6->nexthdr;
+-		memcpy(t->src, &ip6->saddr, sizeof(t->src));
+-		memcpy(t->dst, &ip6->daddr, sizeof(t->dst));
+-		t->sport = ports[0];
+-		t->dport = ports[1];
++		t->l4proto = nexthdr;
++		memcpy(t->src, ip6 + offsetof(struct ipv6hdr, saddr),
++		       sizeof(t->src));
++		memcpy(t->dst, ip6 + offsetof(struct ipv6hdr, daddr),
++		       sizeof(t->dst));
++		memcpy(&t->sport, ip6 + sizeof(struct ipv6hdr), 2);
++		memcpy(&t->dport, ip6 + sizeof(struct ipv6hdr) + 2, 2);
+ 	}
+ }
+ 
+@@ -368,12 +371,20 @@
+ 
+ 	switch (act->mangle.offset) {
+ 	case 0:
+-		if (act->mangle.mask == ~htonl(0xffff))
++		if (act->mangle.mask == 0) {
++			data->src_port = cpu_to_be16(val >> 16);
+ 			data->dst_port = cpu_to_be16(val);
+-		else
++		} else if (act->mangle.mask == ~htonl(0xffff)) {
++			data->dst_port = cpu_to_be16(val);
++		} else if (act->mangle.mask == htonl(0xffff)) {
+ 			data->src_port = cpu_to_be16(val >> 16);
++		} else {
++			return -EOPNOTSUPP;
++		}
+ 		break;
+ 	case 2:
++		if (act->mangle.mask != ~htonl(0xffff) && act->mangle.mask != 0)
++			return -EOPNOTSUPP;
+ 		data->dst_port = cpu_to_be16(val);
+ 		break;
+ 	default:
+@@ -389,6 +400,9 @@
+ {
+ 	__be32 *dest;
+ 
++	if (act->mangle.mask)
++		return -EOPNOTSUPP;
++
+ 	switch (act->mangle.offset) {
+ 	case offsetof(struct iphdr, saddr):
+ 		dest = &data->v4.src_addr;
+@@ -603,9 +617,27 @@
+ 	u8 l4proto = 0;
+ 	int i;
+ 
+-	if (rhashtable_lookup(&ppe->flow_table, &f->cookie, en75_flow_ht_params))
++#define EN75_FLOW_SUPPORTED_KEYS ( \
++	BIT_ULL(FLOW_DISSECTOR_KEY_META) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_TCP) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) | \
++	BIT_ULL(FLOW_DISSECTOR_KEY_PPPOE))
++
++	if (rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				   en75_flow_ht_params))
+ 		return -EEXIST;
+ 
++	if (rule->match.dissector->used_keys & ~EN75_FLOW_SUPPORTED_KEYS) {
++		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++		return -EOPNOTSUPP;
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS) &&
+ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+ 		return en75_ppe_l2_offload_replace(ppe, f);
+@@ -636,6 +668,12 @@
+ 		struct flow_match_basic match;
+ 
+ 		flow_rule_match_basic(rule, &match);
++		if (match.mask->ip_proto != 0xff ||
++		    (match.key->ip_proto != IPPROTO_TCP &&
++		     match.key->ip_proto != IPPROTO_UDP)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++			return -EOPNOTSUPP;
++		}
+ 		l4proto = match.key->ip_proto;
+ 	} else {
+ 		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
+@@ -759,6 +797,11 @@
+ 		struct flow_match_ports ports;
+ 
+ 		flow_rule_match_ports(rule, &ports);
++		if (ports.mask->src != htons(0xffff) ||
++		    ports.mask->dst != htons(0xffff)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_PORTS]++;
++			return -EOPNOTSUPP;
++		}
+ 		data.src_port = ports.key->src;
+ 		data.dst_port = ports.key->dst;
+ 	} else {
+@@ -769,7 +812,16 @@
+ 	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+ 		struct flow_match_ipv4_addrs addrs;
+ 
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++			return -EOPNOTSUPP;
++		}
+ 		flow_rule_match_ipv4_addrs(rule, &addrs);
++		if (addrs.mask->src != htonl(0xffffffff) ||
++		    addrs.mask->dst != htonl(0xffffffff)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++			return -EOPNOTSUPP;
++		}
+ 		data.v4.src_addr = addrs.key->src;
+ 		data.v4.dst_addr = addrs.key->dst;
+ 
+@@ -779,7 +831,18 @@
+ 	if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
+ 		struct flow_match_ipv6_addrs addrs;
+ 
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++			return -EOPNOTSUPP;
++		}
+ 		flow_rule_match_ipv6_addrs(rule, &addrs);
++		for (i = 0; i < 4; i++) {
++			if (addrs.mask->src.s6_addr32[i] != htonl(0xffffffff) ||
++			    addrs.mask->dst.s6_addr32[i] != htonl(0xffffffff)) {
++				ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++				return -EOPNOTSUPP;
++			}
++		}
+ 		data.v6.src_addr = addrs.key->src;
+ 		data.v6.dst_addr = addrs.key->dst;
+ 
+@@ -803,9 +866,13 @@
+ 		switch (act->mangle.htype) {
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++			if (addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++				return -EOPNOTSUPP;
+ 			err = en75_flow_mangle_ports(act, &data);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++			if (addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++				return -EOPNOTSUPP;
+ 			err = en75_flow_mangle_ipv4(act, &data);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
+@@ -936,14 +1003,14 @@
+ }
+ 
+ /* True if live FOE slot @i still holds @want in BIND state. */
+-static bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
+-				const struct en75_foe_entry *want)
++bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
++			 const struct en75_foe_entry *want)
+ {
+ 	return en75_ppe_slot_tuple_matches(ppe, i, want, EN75_FOE_STATE_BIND);
+ }
+ 
+ /* True if slot @i does not hold an active BIND entry. */
+-static bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i)
++bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i)
+ {
+ 	u32 ib1;
+ 
+@@ -993,8 +1060,8 @@
+ 	struct en75_flow_entry *entry;
+ 	unsigned long flags;
+ 
+-	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
+-				  en75_flow_ht_params);
++	entry = rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				       en75_flow_ht_params);
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+@@ -1031,8 +1098,8 @@
+ 	struct en75_flow_entry *entry;
+ 	unsigned long flags;
+ 
+-	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
+-				  en75_flow_ht_params);
++	entry = rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				       en75_flow_ht_params);
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+@@ -1274,21 +1341,20 @@
+ }
+ 
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+-				u32 hw_slot)
++				u32 hw_slot, bool has_dsa_tag)
+ {
+ 	struct en75_flow_entry *entry;
+ 	struct en75_flow_tuple key;
+ 	unsigned long flags;
+ 
+-	if (IS_ERR_OR_NULL(ppe) || !ppe->tuple_table_ready)
++	if (IS_ERR_OR_NULL(ppe) || !READ_ONCE(ppe->tuple_table_ready))
+ 		return;
+ 	if (hw_slot >= EN75_PPE_ENTRIES)
+ 		return;
+ 
+ 	ppe->diag[EN75_DIAG_RXC_CALL]++;
+ 
+-	en75_flow_tuple_from_skb(&key, skb,
+-				 ppe->ndev && netdev_uses_dsa(ppe->ndev));
++	en75_flow_tuple_from_skb(&key, skb, has_dsa_tag);
+ 	if (!key.l4proto) {
+ 		ppe->diag[EN75_DIAG_RXC_NOPARSE]++;
+ 		return;
+@@ -1300,7 +1366,7 @@
+ 	if (!entry) {
+ 		if (!list_empty(&ppe->l2_list))
+ 			en75_ppe_l2_rx_commit(ppe, skb, &key, hw_slot,
+-					      ppe->ndev && netdev_uses_dsa(ppe->ndev));
++					      has_dsa_tag);
+ 		ppe->diag[key.is_v6 ? EN75_DIAG_RXC_NOLK6 :
+ 				      EN75_DIAG_RXC_NOLK4]++;
+ 	} else {
+@@ -1361,10 +1427,14 @@
+ {
+ 	int err;
+ 
+-	if (IS_ERR_OR_NULL(ppe) || !ppe->flow_table_ready)
++	if (IS_ERR_OR_NULL(ppe))
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&ppe->offload_mutex);
++	if (!ppe->flow_table_ready) {
++		mutex_unlock(&ppe->offload_mutex);
++		return -EOPNOTSUPP;
++	}
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+ 		err = en75_ppe_offload_replace(ppe, cls);
+@@ -1396,6 +1466,7 @@
+ struct en75_indr_priv {
+ 	struct list_head list;
+ 	struct net_device *dev;
++	struct flow_block *block;
+ 	struct en75_ppe *ppe;
+ };
+ 
+@@ -1411,12 +1482,13 @@
+ }
+ 
+ static struct en75_indr_priv *
+-en75_indr_block_cb_lookup(struct en75_ppe *ppe, struct net_device *dev)
++en75_indr_block_cb_lookup(struct en75_ppe *ppe, struct net_device *dev,
++			  struct flow_block *block)
+ {
+ 	struct en75_indr_priv *priv;
+ 
+ 	list_for_each_entry(priv, &ppe->indr_block_list, list)
+-		if (priv->dev == dev)
++		if (priv->dev == dev && priv->block == block)
+ 			return priv;
+ 
+ 	return NULL;
+@@ -1448,6 +1520,7 @@
+ 			return -ENOMEM;
+ 
+ 		cb_priv->dev = dev;
++		cb_priv->block = f->block;
+ 		cb_priv->ppe = ppe;
+ 		list_add(&cb_priv->list, &ppe->indr_block_list);
+ 
+@@ -1466,7 +1539,7 @@
+ 		list_add_tail(&block_cb->driver_list, &ppe->indr_block_cb_list);
+ 		return 0;
+ 	case FLOW_BLOCK_UNBIND:
+-		cb_priv = en75_indr_block_cb_lookup(ppe, dev);
++		cb_priv = en75_indr_block_cb_lookup(ppe, dev, f->block);
+ 		if (!cb_priv)
+ 			return -ENOENT;
+ 
+@@ -1643,17 +1716,21 @@
+ 
+ void en75_ppe_offload_deinit(struct en75_ppe *ppe)
+ {
+-	if (!ppe->flow_table_ready)
++	mutex_lock(&ppe->offload_mutex);
++	if (!ppe->flow_table_ready) {
++		mutex_unlock(&ppe->offload_mutex);
+ 		return;
++	}
+ 
+ 	ppe->flow_table_ready = false;
+-	ppe->tuple_table_ready = false;
++	WRITE_ONCE(ppe->tuple_table_ready, false);
++	mutex_unlock(&ppe->offload_mutex);
++
+ 	flow_indr_dev_unregister(en75_setup_indr_cb, ppe, en75_setup_indr_rel);
+ 	/* Wait out any RX-hint lookup that already passed the ready check. */
+ 	synchronize_rcu();
+-	/* Drop the tuple index first so no RX commit can find an entry while
+-	 * the cookie table is being torn down and the entries freed.
+-	 */
++
++	mutex_lock(&ppe->offload_mutex);
+ 	{
+ 		struct en75_flow_entry *parent, *tmp;
+ 		unsigned long flags;
+@@ -1667,4 +1744,5 @@
+ 	}
+ 	rhashtable_destroy(&ppe->tuple_table);
+ 	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
++	mutex_unlock(&ppe->offload_mutex);
+ }
+diff -ruN a/econet_qdma.c b/econet_qdma.c
+--- a/econet_qdma.c	2026-12-05 17:54:51.800022820 +0300
++++ b/econet_qdma.c	2026-12-05 17:56:30.450627225 +0300
+@@ -235,6 +235,18 @@
+ 	skb_set_hash(skb, jhash_1word(hash, 0),
+ 		     PKT_HASH_TYPE_L4);
+ 
++	if (!q->qdma->soc->dscp_byte_swap)
++		sport = FIELD_GET(EN7528_ERX_SPORT_MASK,
++				  desc.msg.erx.bitfield_0);
++	else
++		sport = get_erx_sport(&desc.msg.erx);
++
++	port = en75_get_port(q->qdma->eth, sport);
++	if (WARN_ON_ONCE(!port)) {
++		dev_kfree_skb(skb);
++		return;
++	}
++
+ 	crsn = get_erx_crsn(&desc.msg.erx);
+ 	ppe = en75_eth_ppe(q->qdma->eth);
+ 	if (!IS_ERR_OR_NULL(ppe))
+@@ -248,24 +260,12 @@
+ 		 * A staged (PENDING) offload entry, if any, is published at
+ 		 * the slot the engine itself just reported for this miss.
+ 		 */
+-		en75_ppe_offload_rx_commit(ppe, skb, hash);
++		en75_ppe_offload_rx_commit(ppe, skb, hash, netdev_uses_dsa(port));
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ 
+-	if (!q->qdma->soc->dscp_byte_swap)
+-		sport = FIELD_GET(EN7528_ERX_SPORT_MASK,
+-				  desc.msg.erx.bitfield_0);
+-	else
+-		sport = get_erx_sport(&desc.msg.erx);
+-
+-	port = en75_get_port(q->qdma->eth, sport);
+-	if (WARN_ON_ONCE(!port)) {
+-		dev_kfree_skb(skb);
+-		return;
+-	}
+-
+ 	skb->dev = port;
+ 
+ 	scoped_guard(rcu) {

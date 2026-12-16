@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+chmod 755 /usr/libexec/emergency-intercom 2>/dev/null || true
+exit 0

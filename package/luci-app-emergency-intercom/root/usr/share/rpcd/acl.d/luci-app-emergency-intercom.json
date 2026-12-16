@@ -1,0 +1,19 @@
+{
+	"luci-app-emergency-intercom": {
+		"description": "Manage Offline Emergency SIP Intercom",
+		"read": {
+			"uci": [ "emergency_intercom", "network" ],
+			"file": {
+				"/usr/libexec/emergency-intercom status": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "emergency_intercom" ],
+			"file": {
+				"/usr/libexec/emergency-intercom apply": [ "exec" ],
+				"/usr/libexec/emergency-intercom stop": [ "exec" ],
+				"/usr/libexec/emergency-intercom testcall": [ "exec" ]
+			}
+		}
+	}
+}

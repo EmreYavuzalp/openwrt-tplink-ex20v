@@ -1,0 +1,248 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: tr\n"
+
+msgid "Emergency Intercom"
+msgstr "Acil Durum Çağrı Sistemi"
+
+msgid "Offline Emergency SIP Intercom"
+msgstr "Yerel Acil Durum Çağrı Sistemi (İnternetsiz)"
+
+msgid "Local offline voice & video intercom over Wi-Fi / LAN using Asterisk PJSIP and Linphone. Keeps working even when external internet and GSM networks are down (use a 12V mini-UPS during power outages)."
+msgstr "Asterisk PJSIP ve Linphone kullanarak Wi-Fi / LAN üzerinden yerel, şebekesiz sesli ve görüntülü haberleşme. Dış internet ve GSM şebekeleri kesilse dahi çalışmaya devam eder (elektrik kesintisi için 12V mini-UPS kullanın)."
+
+msgid "Service: "
+msgstr "Servis: "
+
+msgid "RUNNING"
+msgstr "ÇALIŞIYOR"
+
+msgid "STOPPED"
+msgstr "DURDU"
+
+msgid "SIP Server: "
+msgstr "SIP Sunucu: "
+
+msgid "Online Phones: "
+msgstr "Çevrimiçi Telefonlar: "
+
+msgid "Emergency All-Call: "
+msgstr "Acil Toplu Çağrı: "
+
+msgid "Echo Test: "
+msgstr "Yankı Testi: "
+
+msgid "Refresh"
+msgstr "Yenile"
+
+msgid "Test: Ring All Phones"
+msgstr "Test: Tüm Telefonları Çaldır"
+
+msgid "Rings all registered phones at once, as if someone dialed the Emergency All-Call code — for testing without needing a real phone."
+msgstr "Biri Acil Toplu Çağrı kodunu tuşlamış gibi, kayıtlı tüm telefonları aynı anda çaldırır — gerçek bir telefon olmadan test etmek için."
+
+msgid "Test call failed: "
+msgstr "Test çağrısı başarısız: "
+
+msgid "Test call triggered — all registered phones should ring now."
+msgstr "Test çağrısı tetiklendi — kayıtlı tüm telefonlar şimdi çalmalı."
+
+msgid "Asterisk binary not found. Please install asterisk and asterisk-pjsip packages."
+msgstr "Asterisk bulunamadı. Lütfen asterisk ve asterisk-pjsip paketlerini yükleyin."
+
+msgid "Intercom Server Settings"
+msgstr "Çağrı Sistemi Sunucu Ayarları"
+
+msgid "Enable Emergency Intercom"
+msgstr "Acil Durum Çağrı Sistemini Etkinleştir"
+
+msgid "Runs a standalone local SIP server (Asterisk PJSIP) on this router with zero internet or GSM dependency."
+msgstr "İnternet veya GSM bağımlılığı olmadan bu router üzerinde bağımsız yerel SIP sunucusu (Asterisk PJSIP) çalıştırır."
+
+msgid "SIP Port (UDP)"
+msgstr "SIP Portu (UDP)"
+
+msgid "Default: 5070"
+msgstr "Varsayılan: 5070"
+
+msgid "Server IP Override (optional)"
+msgstr "Sunucu IP Adresi (isteğe bağlı)"
+
+msgid "Leave blank to automatically use the router LAN IP (%s)."
+msgstr "Router'ın LAN IP adresini (%s) otomatik kullanmak için boş bırakın."
+
+msgid "Video Call Passthrough"
+msgstr "Görüntülü Arama Geçişi (Passthrough)"
+
+msgid "Allows direct H.265 / VP9 / H.264 / VP8 video between Linphone clients with minimal router CPU usage."
+msgstr "Linphone istemcileri arasında router işlemcisini yormadan doğrudan H.265 / VP9 / H.264 / VP8 görüntülü arama sağlar."
+
+msgid "Emergency All-Call Code"
+msgstr "Acil Toplu Çağrı Kodu"
+
+msgid "Dialing this code rings all other extensions simultaneously (default: *97)."
+msgstr "Bu kod tuşlandığında diğer tüm kayıtlı telefonlar aynı anda çalar (varsayılan: *97)."
+
+msgid "Echo Self-Test Code"
+msgstr "Yankı (Echo) Test Kodu"
+
+msgid "Dialing this code echoes your own voice back to verify audio setup (default: *99)."
+msgstr "Kurulumu doğrulamak için kendi sesinizi yankı olarak geri verir (varsayılan: *99)."
+
+msgid "Save & Apply Intercom"
+msgstr "Kaydet ve Uygula"
+
+msgid "Phones / Extensions"
+msgstr "Telefonlar / Dahililer"
+
+msgid "Add family members, rooms, or neighbors below. Use extension numbers that do not overlap with the main phone system (e.g. 191, 192, 193)."
+msgstr "Aşağıdan aile bireylerini, odaları veya komşuları ekleyin. Ana telefon sistemiyle çakışmayan dahili numaraları kullanın (örn. 191, 192, 193)."
+
+msgid "These extension numbers conflict with the main phone system and are skipped by Emergency Intercom: %s. Delete them and use other numbers (e.g. 191, 192, 193)."
+msgstr "Şu dahili numaraları ana telefon sistemiyle çakıştığı için Acil Durum Çağrı Sistemi tarafından atlandı: %s. Bunları silip farklı numaralar (örn. 191, 192, 193) kullanın."
+
+msgid "Conflicts with main phone (skipped)"
+msgstr "Ana telefonla çakışıyor (atlandı)"
+
+msgid "Extension %s is already used by the main phone system. Please choose a different number (e.g. %s)."
+msgstr "%s dahili numarası ana telefon sisteminde zaten kullanılıyor. Lütfen farklı bir numara seçin (örn. %s)."
+
+msgid "Extension"
+msgstr "Dahili"
+
+msgid "Name / Room"
+msgstr "İsim / Oda"
+
+msgid "Password"
+msgstr "Şifre"
+
+msgid "Status"
+msgstr "Durum"
+
+msgid "Actions"
+msgstr "İşlemler"
+
+msgid "No phones added yet. Add extensions below (e.g. 191, 192, 193), then click \"Save & Apply Intercom\"."
+msgstr "Henüz telefon eklenmedi. Aşağıdan dahili ekleyin (örn. 191, 192, 193) ve ardından \"Kaydet ve Uygula\" butonuna basın."
+
+msgid "These extension numbers already exist in the main phone system and were skipped: %s"
+msgstr "Şu dahili numaraları ana telefon sisteminde zaten kayıtlı olduğu için atlandı: %s"
+
+msgid "Online"
+msgstr "Çevrimiçi"
+
+msgid "Offline"
+msgstr "Çevrimdışı"
+
+msgid "Linphone Info"
+msgstr "Linphone Bilgileri"
+
+msgid "Delete"
+msgstr "Sil"
+
+msgid "Name / Room (e.g. Living Room)"
+msgstr "İsim / Oda (örn. Salon, Anne)"
+
+msgid "Generate random password"
+msgstr "Rastgele şifre üret"
+
+msgid "Random"
+msgstr "Rastgele"
+
+msgid "Add Phone"
+msgstr "Telefon Ekle"
+
+msgid "Linphone Setup Info"
+msgstr "Linphone Kurulum Bilgileri"
+
+msgid "Linphone SIP Setup"
+msgstr "Linphone SIP Kurulumu"
+
+msgid "Open Linphone on the phone -> \"Use SIP Account\" -> enter the values below:"
+msgstr "Telefonda Linphone'u açın -> \"SIP Hesabı Kullan\" -> aşağıdaki bilgileri girin:"
+
+msgid "Display Name"
+msgstr "Görünen Ad"
+
+msgid "Username"
+msgstr "Kullanıcı Adı"
+
+msgid "SIP Domain / Server"
+msgstr "SIP Sunucu / Alan Adı"
+
+msgid "Transport"
+msgstr "Aktarım (Transport)"
+
+msgid "Emergency All-Call"
+msgstr "Acil Toplu Çağrı"
+
+msgid "Echo Self-Test"
+msgstr "Yankı Testi"
+
+msgid "Quick Verification & Emergency Codes:"
+msgstr "Hızlı Doğrulama ve Acil Kodlar:"
+
+msgid "Dial %s to test your microphone & speaker (Echo test)."
+msgstr "Mikrofon ve hoparlörünüzü test etmek için %s tuşlayın (Yankı testi)."
+
+msgid "Dial %s to ring ALL connected intercom phones at once (Emergency All-Call)."
+msgstr "Bağlı TÜM telefonları aynı anda çaldırmak için %s tuşlayın (Acil Toplu Çağrı)."
+
+msgid "On Android, set Linphone battery optimization to \"Unrestricted\" so incoming calls ring reliably."
+msgstr "Android'de gelen aramaların kaçmaması için Linphone pil optimizasyonunu \"Kısıtlanmamış\" olarak ayarlayın."
+
+msgid "Copy"
+msgstr "Kopyala"
+
+msgid "Copied!"
+msgstr "Kopyalandı!"
+
+msgid "Copy All Info"
+msgstr "Tüm Bilgileri Kopyala"
+
+msgid "Close"
+msgstr "Kapat"
+
+msgid "Extension must be 2 to 10 digits (e.g. 191)."
+msgstr "Dahili numara 2 ile 10 basamak arasında rakam olmalıdır (örn. 191)."
+
+msgid "Extension %s already exists."
+msgstr "%s dahili numarası zaten mevcut."
+
+msgid "Password must be at least 4 characters."
+msgstr "Şifre en az 4 karakter olmalıdır."
+
+msgid "Remove extension %s?"
+msgstr "%s dahilisini silmek istiyor musunuz?"
+
+msgid "Invalid SIP port."
+msgstr "Geçersiz SIP portu."
+
+msgid "Applying Configuration"
+msgstr "Ayarlar Uygulanıyor"
+
+msgid "Generating Asterisk PJSIP configuration and restarting service..."
+msgstr "Asterisk PJSIP ayarları oluşturuluyor ve servis yeniden başlatılıyor..."
+
+msgid "Apply failed: "
+msgstr "Uygulama başarısız: "
+
+msgid "Emergency Intercom configuration applied."
+msgstr "Acil durum çağrı sistemi ayarları uygulandı."
+
+msgid "Settings saved and Emergency Intercom applied."
+msgstr "Ayarlar kaydedildi ve Acil Durum Çağrı Sistemi uygulandı."
+
+msgid "Settings saved (Emergency Intercom is disabled)."
+msgstr "Ayarlar kaydedildi (Acil Durum Çağrı Sistemi devre dışı)."
+
+msgid "Extension %s (%s) added and activated."
+msgstr "%s (%s) dahilisi eklendi ve aktif edildi."
+
+msgid "Extension %s removed."
+msgstr "%s dahilisi silindi."
+
+msgid "Error: "
+msgstr "Hata: "
+

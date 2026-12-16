@@ -1,0 +1,30 @@
+# pppd options for /usr/bin/superonline-wan-recover.
+#
+# We act as a PPPoE access concentrator for a line we own and force the peer
+# (our own ISP modem) to authenticate with PAP instead of CHAP, so the modem
+# sends its stored PPPoE username/password in cleartext. Only referenced by the
+# recovery helper, never by the normal PPPoE client.
+
+# Log the control-protocol exchange (the PAP AuthReq carries user+password).
+debug
+logfile /tmp/superonline-recover.log
+
+# Require the peer to authenticate to us, PAP only (refuse CHAP so the modem
+# has to fall back to cleartext PAP).
+require-pap
+refuse-chap
+refuse-mschap
+refuse-mschap-v2
+refuse-eap
+
+# We do not authenticate ourselves to the peer.
+# (no user/name/remotename set)
+
+# Access-concentrator side addressing so LCP/IPCP can proceed.
+noipdefault
+ms-dns 8.8.8.8
+netmask 255.255.255.0
+nodefaultroute
+
+lcp-echo-interval 30
+lcp-echo-failure 4

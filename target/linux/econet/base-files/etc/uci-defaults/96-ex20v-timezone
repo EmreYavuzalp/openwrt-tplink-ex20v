@@ -1,0 +1,59 @@
+#!/bin/sh
+# TP-Link EX20v: system defaults — timezone (Turkey / UTC+3) + hostname.
+#
+# Timezone: OpenWrt ships 'UTC'. Turkey has a permanent UTC+3 offset with no DST
+# since 2016, so the POSIX TZ string is simply "<+03>-3" (sign inverted in POSIX:
+# east-of-UTC becomes negative). zonename is the human-readable Olson name.
+#
+# Hostname: default 'OpenWrt' -> 'EX20v' so the device identifies itself by model
+# in LuCI, SSH prompt and on the network.
+#
+# Runs once at first boot / factory reset; committed values persist across
+# reboots and can still be changed by the user from LuCI afterwards.
+
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "tplink,ex20v" ] || exit 0
+
+uci -q batch <<-EOF
+	set system.@system[0].zonename='Europe/Istanbul'
+	set system.@system[0].timezone='<+03>-3'
+	set system.@system[0].hostname='EX20v'
+	commit system
+EOF
+
+# apply the new hostname immediately (also picked up on next boot from config)
+echo 'EX20v' > /proc/sys/kernel/hostname 2>/dev/null
+
+# --- LuCI default language: Turkish ---
+uci -q set luci.main.lang='tr'
+uci -q commit luci
+
+# --- flow offloading ON by default (software + hardware PPE) ---
+# The econet-eth PPE binds the nftables flowtable, so flow_offloading_hw=1
+# activates the hardware NAT fast-path (gigabit wired). Set both. Same
+# default as the C5v image (commit ad581dcb2d) -- this was missing here,
+# so customer-shipped EX20v images were NOT getting hardware offload by
+# default until now.
+uci -q batch <<-EOF
+	set firewall.@defaults[0].flow_offloading='1'
+	set firewall.@defaults[0].flow_offloading_hw='1'
+	commit firewall
+EOF
+
+# --- conntrack table size increase ---
+# Live unit observed with nf_conntrack_max=54272 (kernel's RAM-based auto-size
+# for this box's ~432MB usable window) running flat out of entries under
+# normal daily use (IPsec + WireGuard + 2 DoH upstreams + Wi-Fi clients +
+# flow offload all adding table entries) -- "nf_conntrack: table full,
+# dropping packet" in dmesg, with the table pinned at count==max. Override
+# just the sysctl ceiling to 4x (hash table itself stays auto-sized; a few
+# more entries per bucket on average is irrelevant at this scale). Costs
+# roughly 150 bytes/entry * extra ~163K possible entries =~ 24MB worst case,
+# fine on this box's RAM.
+cat >> /etc/sysctl.conf <<-EOF
+
+# EX20v: conntrack table was observed full under normal use, raised 4x (see
+# uci-defaults/96-ex20v-timezone)
+net.netfilter.nf_conntrack_max=217088
+EOF
+
+exit 0

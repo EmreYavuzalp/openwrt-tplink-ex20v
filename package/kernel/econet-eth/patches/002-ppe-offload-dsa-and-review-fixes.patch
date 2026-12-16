@@ -1,0 +1,3101 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: PPE/FOE hardware NAT offload, DSA special tags, TX checksums, and review fixes
+
+Includes endian-independent struct gdm_vlan, EN751221/EN7528 PPE/FOE offload
+with DSA conduit support (set_gdm_vlan_ttx + stag_en + set_queue(3+port)),
+all PR #18 review fixes (stacked VLAN check, UDP match, collision safety,
+aging/ownership reconciliation, BIND_TIMESTAMP lastused), and VPM_TPID=0x8100.
+
+--- a/Kbuild
++++ b/Kbuild
+@@ -1,6 +1,7 @@
+ obj-m := econet-eth.o
+ 
+-econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o
++econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o \
++		econet_ppe.o econet_ppe_debug.o econet_foe.o econet_ppe_offload.o
+ 
+ ifeq ($(CONFIG_NET_DSA_MT7530_EXT),y)
+ obj-m += mt7530-mdio.o mt7530-mmio.o mt7530.o
+--- a/gdm_regs.h
++++ b/gdm_regs.h
+@@ -13,21 +13,22 @@
+ 
+ /** gdm: GDM Registers */
+ struct gdm {
+-	/** gdm_vlan: VLAN tag control */
+-	struct gdm_vlan {
+-		/** gdm_vlan_tpid: If inserting a MTK Special Tag, this TPID will be used */
+-		u16 tpid;
+-
+-		/**
+-		 * See accessors:
+-		 * is_gdm_vlan_urx()
+-		 * set_gdm_vlan_urx()
+-		 * is_gdm_vlan_ttx()
+-		 * set_gdm_vlan_ttx()
+-		 */
+-		u16 bitfield_0;
+-
+-	} vlan;
++	/**
++	 * gdm_vlan: VLAN tag control
++	 * Register layout (32-bit word):
++	 * - Bits 31-16: TPID (if inserting a MTK Special Tag, this TPID is used)
++	 * - Bit 1: URX
++	 * - Bit 0: TTX
++	 *
++	 * See accessors:
++	 * get_gdm_vlan_tpid()
++	 * set_gdm_vlan_tpid()
++	 * is_gdm_vlan_urx()
++	 * set_gdm_vlan_urx()
++	 * is_gdm_vlan_ttx()
++	 * set_gdm_vlan_ttx()
++	 */
++	struct gdm_vlan { u32 word; } vlan;
+ 
+ 	/** gdm_pppoe: PPPoE header control */
+ 	struct gdm_pppoe {
+@@ -656,27 +657,36 @@
+ };
+ 
+ /**
+- * Bitfield accessors for: gdm_vlan bitfield_0
++ * Bitfield accessors for: gdm_vlan
+  */
+ 
++#define GDM_VLAN_TPID_MASK				GENMASK(31, 16)
+ #define GDM_VLAN_URX					BIT(1)
+ #define GDM_VLAN_TTX					BIT(0)
+ 
+ 
++/** If inserting a MTK Special Tag, this TPID will be used */
++static inline u16 get_gdm_vlan_tpid(struct gdm_vlan *x) {
++	return FIELD_GET(GDM_VLAN_TPID_MASK, x->word);
++}
++static inline void set_gdm_vlan_tpid(struct gdm_vlan *x, u16 v) {
++	x->word = FIELD_SET(x->word, GDM_VLAN_TPID_MASK, v);
++}
++
+ /** Untag incoming tagged packets (and put the tag in the DESC) */
+ static inline bool is_gdm_vlan_urx(struct gdm_vlan *x) {
+-	return FIELD_GET(GDM_VLAN_URX, x->bitfield_0);
++	return FIELD_GET(GDM_VLAN_URX, x->word);
+ }
+ static inline void set_gdm_vlan_urx(struct gdm_vlan *x, bool v) {
+-	x->bitfield_0 = FIELD_SET(x->bitfield_0, GDM_VLAN_URX, v);
++	x->word = FIELD_SET(x->word, GDM_VLAN_URX, v);
+ }
+ 
+ /** Insert MTK Special Tag when sending packets */
+ static inline bool is_gdm_vlan_ttx(struct gdm_vlan *x) {
+-	return FIELD_GET(GDM_VLAN_TTX, x->bitfield_0);
++	return FIELD_GET(GDM_VLAN_TTX, x->word);
+ }
+ static inline void set_gdm_vlan_ttx(struct gdm_vlan *x, bool v) {
+-	x->bitfield_0 = FIELD_SET(x->bitfield_0, GDM_VLAN_TTX, v);
++	x->word = FIELD_SET(x->word, GDM_VLAN_TTX, v);
+ }
+ 
+ /**
+--- a/econet_eth_pvt.h
++++ b/econet_eth_pvt.h
+@@ -14,7 +14,9 @@
+ #include "qdma_regs.h"
+ #include "gdm_regs.h"
+ 
++struct dentry;
+ struct en75_debug;
++struct en75_ppe;
+ 
+ struct en75_soc_data {
+ 	bool dscp_byte_swap;
+@@ -153,6 +155,7 @@
+ 
+ struct en75_debug *en75_debugfs_init(struct en75_debug_conf *config);
+ void en75_debugfs_exit(struct en75_debug *debug);
++struct dentry *en75_debugfs_root(struct en75_debug *debug);
+ 
+ struct en75_eth {
+ 	struct device *dev;
+@@ -160,6 +163,9 @@
+ 
+ /* Called in softirq context */
+ struct net_device *en75_get_port(struct en75_eth *eth, enum etx_fport sport);
++struct en75_ppe *en75_eth_ppe(struct en75_eth *eth);
++u16 en75_fe_foe_timestamp(struct en75_eth *eth);
++void en75_port_enable_ppe_fwd(struct net_device *dev, struct en75_ppe *ppe);
+ 
+ /* Called from the port driver to the main eth to notify the switch */
+ int en75_port_set_macaddr(struct en75_eth *eth, enum etx_fport portn,
+--- a/econet_eth_debug.c
++++ b/econet_eth_debug.c
+@@ -621,9 +621,16 @@
+ 	return ERR_PTR(ret);
+ }
+ 
++struct dentry *en75_debugfs_root(struct en75_debug *debug)
++{
++	if (IS_ERR_OR_NULL(debug))
++		return NULL;
++	return debug->dir;
++}
++
+ void en75_debugfs_exit(struct en75_debug *debug)
+ {
+-	if (!debug) 
++	if (IS_ERR_OR_NULL(debug))
+ 		return;
+ 	debugfs_remove_recursive(debug->dir);
+ 	kfree(debug);
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -33,6 +33,7 @@
+ #include <linux/of_net.h>
+ 
+ #include "gdm_regs.h"
++#include "econet_ppe.h"
+ #include "linux/dev_printk.h"
+ #include "linux/ioport.h"
+ #include "linux/mdio.h"
+@@ -91,6 +92,7 @@
+ 	int				qdma_irq[EN75_NUM_QDMA * QDMA_NUM_IRQS];
+ 	struct en75_qdma		*qdma[EN75_NUM_QDMA];
+ 	struct en75_debug		*debug;
++	struct en75_ppe			*ppe;
+ 	/* Whether our register window covers the on-die switch, see probe. */
+ 	bool				has_switch_regs;
+ };
+@@ -143,7 +145,10 @@
+ 	if (sport == ETX_FPORT_GDM2) {
+ 		return ep->ports[1];
+ 	} else {
+-		if (sport != ETX_FPORT_GDM1)
++		/* With GDM special tag on, 8 + switch port belongs to GDM1. */
++		if (sport != ETX_FPORT_GDM1 &&
++		    !(ep->ports[0] && netdev_uses_dsa(ep->ports[0]) &&
++		      sport >= 8))
+ 			dev_info_ratelimited(eth->dev,
+ 					     "rx: on unexpected fport %d\n",
+ 					     sport);
+@@ -151,6 +156,21 @@
+ 	}
+ }
+ 
++struct en75_ppe *en75_eth_ppe(struct en75_eth *eth)
++{
++	struct en75_eth_pvt *ep = (struct en75_eth_pvt *)eth;
++
++	return ep->ppe;
++}
++
++u16 en75_fe_foe_timestamp(struct en75_eth *eth)
++{
++	struct en75_eth_pvt *ep = (struct en75_eth_pvt *)eth;
++
++	return en75_rreg(&ep->regs->fe[EN75_FE_FOE_TS / sizeof(u32)]) &
++	       EN75_FOE_IB1_BIND_TIMESTAMP;
++}
++
+ int en75_port_set_macaddr(struct en75_eth *eth, enum etx_fport portn, const u8 *addr)
+ {
+ 	struct en75_eth_pvt *ep = (struct en75_eth_pvt *) eth;
+@@ -252,6 +272,8 @@
+ 	if (!eth)
+ 		return;
+ 
++	en75_ppe_stop(eth->ppe);
++
+ 	en75_debugfs_exit(eth->debug);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
+@@ -371,6 +393,25 @@
+ 
+ 	eth->debug = en75_debugfs_init(&debug_conf);
+ 
++	/*
++	 * The PPE is optional: if it cannot be brought up (e.g. the FOE table
++	 * allocation fails) carry on without hardware offload rather than
++	 * failing the whole device.
++	 */
++	eth->ppe = en75_ppe_init(&eth->pub, eth->regs->ppe,
++				 en75_debugfs_root(eth->debug));
++	if (IS_ERR(eth->ppe)) {
++		dev_warn(&pdev->dev, "PPE init failed (%pe), offload disabled\n",
++			 eth->ppe);
++		eth->ppe = NULL;
++	} else {
++		en75_ppe_start(eth->ppe);
++		for (i = 0; i < ARRAY_SIZE(eth->ports); i++)
++			if (eth->ports[i])
++				en75_port_enable_ppe_fwd(eth->ports[i],
++							 eth->ppe);
++	}
++
+ 	/* Configure the MT7530 as a dumb switch, unless it is managed by DSA */
+ 	if (eth->has_switch_regs) {
+ 		en75_wreg(EN75_PMCR_CONFIG, &regs->switch_regs[MT753X_PMCR_P(5) / 4]);
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -12,8 +12,11 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/of_net.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
+ 
+ #include "econet_eth_pvt.h"
++#include "econet_ppe.h"
+ #include "gdm_regs.h"
+ #include "qdma_desc.h"
+ 
+@@ -57,6 +60,10 @@
+ 	/* Protects accesses to hardware regs */
+ 	spinlock_t reg_lock;
+ 
++	/* PPE engine for flow-table offload; NULL if offload is off. */
++	struct en75_ppe *ppe;
++	struct list_head tc_block_cb_list;
++
+ 	struct en75_hw_stats stats;
+ 
+ 	// DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
+@@ -126,6 +133,35 @@
+ 	en75_wreg(fc, &port->regs->fwd_cfg);
+ }
+ 
++/*
++ * Route routed/NAT traffic to the PPE for hardware offload. Until flows are
++ * bound the PPE misses every packet and punts it to the CPU, so behaviour is
++ * functionally unchanged. Called from probe once the PPE has been started.
++ */
++void en75_port_enable_ppe_fwd(struct net_device *dev, struct en75_ppe *ppe)
++{
++	struct en75_gdm_port *port = netdev_priv(dev);
++	struct fwd_cfg fc;
++	u32 old;
++
++	port->ppe = ppe;
++	if (port->fport == ETX_FPORT_GDM1)
++		ppe->ndev = dev;
++
++	guard(spinlock)(&port->reg_lock);
++	fc = en75_rreg(&port->regs->fwd_cfg);
++	old = fc.word;
++	set_gdm_fwd_cfg_mymac_fport(&fc, ETX_FPORT_PPE);
++	set_gdm_fwd_cfg_default_fport(&fc, ETX_FPORT_PPE);
++	en75_wreg(fc, &port->regs->fwd_cfg);
++
++	netdev_info(dev, "PPE GDM fwd_cfg: old=%08x new=%08x mymac=%u bcast=%u mcast=%u default=%u\n",
++		    old, fc.word, get_gdm_fwd_cfg_mymac_fport(&fc),
++		    get_gdm_fwd_cfg_bcast_fport(&fc),
++		    get_gdm_fwd_cfg_mcast_fport(&fc),
++		    get_gdm_fwd_cfg_default_fport(&fc));
++}
++
+ static int en75_dev_init(struct net_device *dev)
+ {
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+@@ -162,15 +198,23 @@
+ 	}
+ #endif
+ 
+-	// TODO DSA
+-	// if (netdev_uses_dsa(dev))
+-	// 	airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
+-	// 		      GDM_STAG_EN_MASK);
+-	// else
+-	// 	airoha_fe_clear(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
+-	// 			GDM_STAG_EN_MASK);
+-
+ 	guard(spinlock)(&port->reg_lock);
++	if (netdev_uses_dsa(dev)) {
++		struct gdm_vlan gvl = en75_rreg(&port->regs->vlan);
++
++		/*
++		 * Behind a DSA switch, tell the GDM that frames carry the MTK
++		 * special tag (vendor macEN7512STagEnable()): without ttx the
++		 * QDMA computes TX checksums at the wrong offset, and without
++		 * stag_en the PPE cannot parse received DSA-tagged frames.
++		 */
++		set_gdm_vlan_ttx(&gvl, true);
++		en75_wreg(gvl, &port->regs->vlan);
++		en75_wreg(1U, &port->regs->stag_en);
++		netdev_info(dev, "special tag: vlan %08x stag_en %08x\n",
++			    gvl.word, en75_rreg(&port->regs->stag_en));
++	}
++
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+ 	set_gdm_len_th_runt_len(&rlt, 60);
+ 	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);
+@@ -213,6 +257,17 @@
+ 	set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
+ 	set_etx_fport(&msg.etx, port->fport);
+ 
++	/*
++	 * The QDMA generates IP/TCP/UDP checksums on demand (ICO/UCO/TCO).
++	 * Setting all three is safe: hardware only applies the ones matching
++	 * the parsed packet, matching mtk_eth_soc's TX_DMA_CHKSUM convention.
++	 */
++	if (skb->ip_summed == CHECKSUM_PARTIAL) {
++		set_etx_ico(&msg.etx, true);
++		set_etx_uco(&msg.etx, true);
++		set_etx_tco(&msg.etx, true);
++	}
++
+ 	/* Non-linear skbs are unsupported, we shouldn't get them but
+ 	 * if we do, we'll attempt to linearize. */
+ 	if (skb_linearize(skb))
+@@ -398,12 +453,88 @@
+ 	} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+ }
+ 
++/*
++ * Flowtable offload. A DSA user port hands TC_SETUP_FT to its conduit
++ * (dsa_user_setup_ft_block()), so the GDM netdev has to accept the block.
++ */
++static int en75_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
++				  void *cb_priv)
++{
++	struct net_device *dev = cb_priv;
++	struct en75_gdm_port *port = netdev_priv(dev);
++
++	if (type != TC_SETUP_CLSFLOWER || IS_ERR_OR_NULL(port->ppe))
++		return -EOPNOTSUPP;
++
++	return en75_ppe_offload_cmd(port->ppe, type_data);
++}
++
++static int en75_setup_tc_block(struct net_device *dev,
++			       struct flow_block_offload *f)
++{
++	flow_setup_cb_t *cb = en75_setup_tc_block_cb;
++	struct en75_gdm_port *port = netdev_priv(dev);
++	struct flow_block_cb *block_cb;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &port->tc_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, cb, dev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++		block_cb = flow_block_cb_alloc(cb, dev, dev, NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &port->tc_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, cb, dev);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int en75_dev_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			     void *type_data)
++{
++	struct en75_gdm_port *port = netdev_priv(dev);
++
++	if (IS_ERR_OR_NULL(port->ppe))
++		return -EOPNOTSUPP;
++
++	switch (type) {
++	case TC_SETUP_BLOCK:
++	case TC_SETUP_FT:
++		return en75_setup_tc_block(dev, type_data);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static const struct net_device_ops en75_netdev_ops = {
+ 	.ndo_init		= en75_dev_init,
+ 	.ndo_open		= en75_dev_open,
+ 	.ndo_stop		= en75_dev_stop,
+ 	.ndo_change_mtu		= en75_dev_change_mtu,
+ 	.ndo_start_xmit		= en75_dev_xmit,
++	.ndo_setup_tc		= en75_dev_setup_tc,
+ 	.ndo_get_stats64        = en75_dev_get_stats64,
+ 	.ndo_set_mac_address	= en75_dev_set_macaddr,
+ };
+@@ -439,20 +570,22 @@
+ 	ndev->watchdog_timeo = 5 * HZ;
+ 
+ 	/*
+-	 * This driver is meant to forward packets, not send/receive them.
+-	 * Therefore most features are not that useful.
+-	 *
+ 	 * NETIF_F_TSO | NETIF_F_TSO6:
+ 	 *   - Supported in EN751627, not in EN751221, not used in forwarding.
+ 	 *
+-	 * NETIF_F_IP_CSUM | NETIF_F_RXCSUM | NETIF_F_IPV6_CSUM:
+-	 *   - Supported but disabled for simplicity.
++	 * NETIF_F_RXCSUM:
++	 *   - Left disabled for simplicity (RX already marks skbs
++	 *     CHECKSUM_UNNECESSARY).
++	 *
++	 * NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM:
++	 *   - TX checksum generation via ICO/UCO/TCO enables in the TX
++	 *     message. Matters for the CPU path (Wi-Fi forwarding, tunnels,
++	 *     locally originated traffic); the PPE path never sees the CPU.
+ 	 *
+ 	 * NETIF_F_HW_TC:
+-	 *   - TODO: When we get the PPE working, we will enable this for
+-	 *           TC_SETUP_BLOCK / TC_SETUP_FT for NAT flow-table offloading.
++	 *   - Enabled for TC_SETUP_BLOCK / TC_SETUP_FT PPE flow-table offload.
+ 	 */
+-	ndev->hw_features = 0;
++	ndev->hw_features = NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_TC;
+ 
+ 	ndev->features |= ndev->hw_features;
+ 	ndev->vlan_features = ndev->hw_features;
+@@ -473,6 +606,7 @@
+ 	u64_stats_init(&port->stats.syncp);
+ 	spin_lock_init(&port->stats.lock);
+ 	spin_lock_init(&port->reg_lock);
++	INIT_LIST_HEAD(&port->tc_block_cb_list);
+ 	port->stats.g2_stats = has_g2_stats;
+ 	port->dev = ndev;
+ 	port->regs = regs;
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -17,6 +17,16 @@
+ #include "qdma_desc.h"
+ #include "qdma_regs.h"
+ #include "econet_eth_pvt.h"
++#include "econet_ppe.h"
++
++/*
++ * PPE CPU_REASON codes (erx crsn field) relevant to flow-offload RX hints:
++ * all three mean the engine missed and, under SEARCH_MISS=FORWARD_BUILD,
++ * auto-learned an UNBIND entry at its real search slot for this tuple.
++ */
++#define EN75_PPE_CRSN_UN_HIT			0x0d
++#define EN75_PPE_CRSN_HIT_UNBIND		0x0e
++#define EN75_PPE_CRSN_HIT_UNBIND_RATE_REACHED	0x0f
+ 
+ /* Reserve cache-aligned headroom so PPPoE/VLAN/DSA encapsulation avoids skb reallocation. */
+ #define EN75_RX_HEADROOM		128
+@@ -182,12 +192,14 @@
+ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
+ 	struct en75_eth_hook *hook;
+ 	struct net_device *port;
++	struct en75_ppe *ppe;
+ 	struct sk_buff *skb;
+ 	struct page *page;
+ 	struct desc desc;
+ 	dma_addr_t dma_addr;
+ 	u32 hash;
+ 	u8 sport;
++	u8 crsn;
+ 	int len;
+ 
+ 	memcpy(&desc, &q->desc[cpu_i], sizeof(desc));
+@@ -223,8 +235,24 @@
+ 	skb_set_hash(skb, jhash_1word(hash, 0),
+ 		     PKT_HASH_TYPE_L4);
+ 
+-	/* TODO: When we begin supporting the PPE, we will handle
+-	 *       PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED here. */
++	crsn = get_erx_crsn(&desc.msg.erx);
++	ppe = en75_eth_ppe(q->qdma->eth);
++	if (!IS_ERR_OR_NULL(ppe))
++		ppe->diag_crsn[crsn]++;
++
++	switch (crsn) {
++	case EN75_PPE_CRSN_UN_HIT:
++	case EN75_PPE_CRSN_HIT_UNBIND:
++	case EN75_PPE_CRSN_HIT_UNBIND_RATE_REACHED:
++		/*
++		 * A staged (PENDING) offload entry, if any, is published at
++		 * the slot the engine itself just reported for this miss.
++		 */
++		en75_ppe_offload_rx_commit(ppe, skb, hash);
++		break;
++	default:
++		break;
++	}
+ 
+ 	if (!q->qdma->soc->dscp_byte_swap)
+ 		sport = FIELD_GET(EN7528_ERX_SPORT_MASK,
+--- /dev/null
++++ b/econet_foe.h
+@@ -0,0 +1,191 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Hardware FOE (Flow Offload Engine) table entry layout for the EcoNet
++ * EN751221 PPE.
++ *
++ * The entry is the MediaTek "netsys v1" 80-byte format (mt7621 class). The
++ * field layout below mirrors mainline mtk_ppe.h so the entry construction
++ * helpers can be ported with matching offsets. Unlike mainline the mac_info
++ * here carries only the v1 fields (20 bytes); that is what makes the IPv6
++ * 5-tuple variant come out to exactly 80 bytes.
++ */
++#ifndef ECONET_FOE_H
++#define ECONET_FOE_H
++
++#include <linux/bits.h>
++#include <linux/build_bug.h>
++#include <linux/if_ether.h>
++#include <linux/types.h>
++
++/* Information block 1 (entry word 0). */
++#define EN75_FOE_IB1_UNBIND_TIMESTAMP	GENMASK(7, 0)
++#define EN75_FOE_IB1_UNBIND_PACKETS	GENMASK(23, 8)
++#define EN75_FOE_IB1_UNBIND_PREBIND	BIT(24)
++
++#define EN75_FOE_IB1_BIND_TIMESTAMP	GENMASK(14, 0)
++#define EN75_FOE_IB1_BIND_KEEPALIVE	BIT(15)
++#define EN75_FOE_IB1_BIND_VLAN_LAYER	GENMASK(18, 16)
++#define EN75_FOE_IB1_BIND_PPPOE		BIT(19)
++#define EN75_FOE_IB1_BIND_VLAN_TAG	BIT(20)
++#define EN75_FOE_IB1_BIND_PKT_SAMPLE	BIT(21)
++#define EN75_FOE_IB1_BIND_CACHE		BIT(22)
++#define EN75_FOE_IB1_BIND_TUNNEL_DECAP	BIT(23)
++#define EN75_FOE_IB1_BIND_TTL		BIT(24)
++
++#define EN75_FOE_IB1_PACKET_TYPE	GENMASK(27, 25)
++#define EN75_FOE_IB1_STATE		GENMASK(29, 28)
++#define EN75_FOE_IB1_UDP		BIT(30)
++#define EN75_FOE_IB1_STATIC		BIT(31)
++
++enum {
++	EN75_FOE_STATE_INVALID,
++	EN75_FOE_STATE_UNBIND,
++	EN75_FOE_STATE_BIND,
++	EN75_FOE_STATE_FIN,
++};
++
++enum {
++	EN75_PPE_PKT_TYPE_IPV4_HNAPT		= 0,
++	EN75_PPE_PKT_TYPE_IPV4_ROUTE		= 1,
++	EN75_PPE_PKT_TYPE_BRIDGE		= 2,
++	EN75_PPE_PKT_TYPE_IPV4_DSLITE		= 3,
++	EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T		= 4,
++	EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T		= 5,
++	EN75_PPE_PKT_TYPE_IPV6_6RD		= 7,
++};
++
++/* Two FOE entries share a hash bucket (vendor gPpeHashMode / mtk hash_offset). */
++#define EN75_PPE_HASH_OFFSET		2
++
++/* Information block 2. */
++#define EN75_FOE_IB2_QID		GENMASK(3, 0)
++#define EN75_FOE_IB2_PSE_QOS		BIT(4)
++#define EN75_FOE_IB2_DEST_PORT		GENMASK(7, 5)
++#define EN75_FOE_IB2_MULTICAST		BIT(8)
++#define EN75_FOE_IB2_WDMA_QID2		GENMASK(13, 12)
++#define EN75_FOE_IB2_WDMA_DEVIDX	BIT(16)
++#define EN75_FOE_IB2_WDMA_WINFO		BIT(17)
++#define EN75_FOE_IB2_PORT_MG		GENMASK(17, 12)
++#define EN75_FOE_IB2_PORT_AG		GENMASK(23, 18)
++#define EN75_FOE_IB2_DSCP		GENMASK(31, 24)
++
++/* Shared L2 trailer: rewritten MAC/VLAN/PPPoE header for the bound flow.
++ *
++ * Each two-u16 wire pair (vlan/etype, vlan/mac-lo, pppoe/mac-lo) is kept as
++ * one plain u32 word with GENMASK/FIELD_PREP accessors instead of two named
++ * u16 struct members. That makes the layout host-endian-agnostic by
++ * construction: __en75_ppe_foe_commit() byte-swaps each 32-bit word
++ * (cpu_to_le32) on its way into the LE table, and FIELD_PREP/FIELD_GET
++ * always operate on the value, never on its in-memory byte order, so there
++ * is nothing left for a big-endian host to get wrong.
++ */
++#define EN75_MAC_INFO_VLAN1		GENMASK(15, 0)
++#define EN75_MAC_INFO_ETYPE		GENMASK(31, 16)
++#define EN75_MAC_INFO_VLAN2		GENMASK(15, 0)
++#define EN75_MAC_INFO_DEST_MAC_LO	GENMASK(31, 16)
++#define EN75_MAC_INFO_PPPOE_ID		GENMASK(15, 0)
++#define EN75_MAC_INFO_SRC_MAC_LO	GENMASK(31, 16)
++
++struct en75_foe_mac_info {
++	u32 w0; /* EN75_MAC_INFO_VLAN1 | EN75_MAC_INFO_ETYPE */
++	u32 dest_mac_hi;
++	u32 w1; /* EN75_MAC_INFO_VLAN2 | EN75_MAC_INFO_DEST_MAC_LO */
++	u32 src_mac_hi;
++	u32 w2; /* EN75_MAC_INFO_PPPOE_ID | EN75_MAC_INFO_SRC_MAC_LO */
++};
++
++static_assert(sizeof(struct en75_foe_mac_info) == 20,
++	       "v1 FOE mac_info must be 20 bytes");
++
++/* Poison pattern for an L4-port field the hardware never reads (route
++ * entries, bridge entries): matches the vendor entry's sentinel bytes so a
++ * partial match can never alias a real port pair. The low byte is the only
++ * one ever consulted (en75_foe_entry_hash()'s l4proto use); the other three
++ * stay 0xa5 for parity with the vendor table.
++ */
++#define EN75_PPE_TUPLE_PAD	0xa5a5a500
++
++struct en75_ipv4_tuple {
++	u32 src_ip;
++	u32 dest_ip;
++	u32 ports; /* HNAPT/NAPT: (src_port << 16) | dest_port, host order
++		    * before __en75_ppe_foe_commit(). Route entries carry no
++		    * ports: EN75_PPE_TUPLE_PAD | l4proto instead.
++		    */
++};
++
++/* IPv4 NAT / NAPT entry. */
++struct en75_foe_ipv4 {
++	struct en75_ipv4_tuple orig;
++
++	u32 ib2;
++
++	struct en75_ipv4_tuple new;
++
++	/*
++	 * Per-entry timestamp: unused by this hardware (aging instead reads
++	 * ib1's BIND_TIMESTAMP via en75_ppe_timestamp()); kept as 32-bit words
++	 * to match the mainline mtk_ppe v1 layout without endian ambiguity.
++	 */
++	u32 _rsv0[2];
++
++	/* Unused by this driver; no current setter. Byte layout per upstream
++	 * review: act_dp [7:0], tsid [15:8], channel [23:16] (useful for
++	 * traffic shaping), reserved [31:24].
++	 */
++#define EN75_FOE_UDF_ACT_DP	GENMASK(7, 0)
++#define EN75_FOE_UDF_TSID	GENMASK(15, 8)
++#define EN75_FOE_UDF_CHANNEL	GENMASK(23, 16)
++	u32 udf_tsid;
++
++	struct en75_foe_mac_info l2;
++};
++
++/* IPv6 3-tuple / 5-tuple route entry. */
++struct en75_foe_ipv6 {
++	u32 src_ip[4];
++	u32 dest_ip[4];
++
++	u32 ports; /* 5-tuple: (src_port << 16) | dest_port, host order before
++		    * __en75_ppe_foe_commit(). 3-tuple: EN75_PPE_TUPLE_PAD |
++		    * l4proto instead (see en75_ipv4_tuple::ports).
++		    */
++
++	u32 _rsv[3];
++
++	u32 udf;
++
++	u32 ib2;
++	struct en75_foe_mac_info l2;
++};
++
++/* One 80-byte hardware FOE table entry. */
++struct en75_foe_entry {
++	u32 ib1;
++	union {
++		struct en75_foe_ipv4	ipv4;
++		struct en75_foe_ipv6	ipv6;
++		u32			data[19];
++	};
++};
++
++static_assert(sizeof(struct en75_foe_entry) == 80,
++	       "FOE entry must be 80 bytes (MTK v1 layout)");
++
++/* FOE table-entry construction (econet_foe.c). Pure host-memory helpers. */
++int en75_foe_entry_prepare(struct en75_foe_entry *entry, int type, int l4proto,
++			   u8 pse_port, const u8 *src_mac, const u8 *dest_mac);
++int en75_foe_entry_set_pse_port(struct en75_foe_entry *entry, u8 port);
++int en75_foe_entry_set_ipv4_tuple(struct en75_foe_entry *entry, bool egress,
++				  __be32 src_addr, __be16 src_port,
++				  __be32 dest_addr, __be16 dest_port);
++int en75_foe_entry_set_ipv6_tuple(struct en75_foe_entry *entry,
++				  __be32 *src_addr, __be16 src_port,
++				  __be32 *dest_addr, __be16 dest_port);
++int en75_foe_entry_set_vlan(struct en75_foe_entry *entry, int vid);
++int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port);
++int en75_foe_entry_set_queue(struct en75_foe_entry *entry, int queue);
++int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid);
++u32 en75_foe_entry_hash(struct en75_foe_entry *entry);
++
++#endif /* ECONET_FOE_H */
+--- /dev/null
++++ b/econet_foe.c
+@@ -0,0 +1,344 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FOE (Flow Offload Engine) table-entry construction for the EcoNet EN751221
++ * PPE.
++ *
++ * These helpers build a single 80-byte MediaTek "netsys v1" FOE entry in host
++ * memory: the L3 tuple, the rewritten L2 header (MAC/VLAN/PPPoE) and the
++ * information blocks that tell the engine how to forward a bound flow. They
++ * mirror the mainline mtk_ppe entry builders (the v1 path only) so the field
++ * encodings match the hardware the vendor hw_nat.ko drives.
++ *
++ * Everything here is pure: it only touches the caller's struct en75_foe_entry
++ * and never the hardware. Committing a finished entry into the live FOE table
++ * (timestamp, cache flush, table write) is done elsewhere.
++ */
++#include <linux/bitfield.h>
++#include <linux/swab.h>
++#include <linux/bitops.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/in.h>
++#include <linux/kernel.h>
++#include <linux/unaligned.h>
++
++#include "econet_ppe.h"
++
++static int en75_get_ib1_pkt_type(u32 ib1)
++{
++	return FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, ib1);
++}
++
++/*
++ * The rewritten L2 header lives at a type-dependent offset: the IPv6/dslite/
++ * 6rd entries share the larger ipv6 body, and the IPv4 NAT/route entries use
++ * the ipv4 body.
++ */
++static struct en75_foe_mac_info *en75_foe_entry_l2(struct en75_foe_entry *entry)
++{
++	int type = en75_get_ib1_pkt_type(entry->ib1);
++
++	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE)
++		return &entry->ipv6.l2;
++
++	return &entry->ipv4.l2;
++}
++
++static u32 *en75_foe_entry_ib2(struct en75_foe_entry *entry)
++{
++	int type = en75_get_ib1_pkt_type(entry->ib1);
++
++	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE)
++		return &entry->ipv6.ib2;
++
++	return &entry->ipv4.ib2;
++}
++
++/**
++ * en75_foe_entry_prepare() - initialise a FOE entry for a flow.
++ * @entry:    entry to fill (fully overwritten).
++ * @type:     EN75_PPE_PKT_TYPE_* of the flow.
++ * @l4proto:  IP L4 protocol (selects the UDP information bit).
++ * @pse_port: PSE egress port the bound flow is forwarded to (etx_fport).
++ * @src_mac:  rewritten source MAC (the router's egress MAC).
++ * @dest_mac: rewritten destination MAC (the next hop).
++ *
++ * Sets the entry to the BIND state with the L2 rewrite header and the
++ * information blocks. The L3 tuple is filled in afterwards with the
++ * en75_foe_entry_set_*_tuple() helpers.
++ */
++int en75_foe_entry_prepare(struct en75_foe_entry *entry, int type, int l4proto,
++			   u8 pse_port, const u8 *src_mac, const u8 *dest_mac)
++{
++	struct en75_foe_mac_info *l2;
++	u32 ports_pad, val;
++
++	memset(entry, 0, sizeof(*entry));
++
++	entry->ib1 = FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND) |
++		     FIELD_PREP(EN75_FOE_IB1_PACKET_TYPE, type) |
++		     FIELD_PREP(EN75_FOE_IB1_UDP, l4proto == IPPROTO_UDP) |
++		     EN75_FOE_IB1_BIND_CACHE | EN75_FOE_IB1_BIND_TTL;
++
++	val = FIELD_PREP(EN75_FOE_IB2_DEST_PORT, pse_port) |
++	      FIELD_PREP(EN75_FOE_IB2_PORT_MG, 0x3f) |
++	      FIELD_PREP(EN75_FOE_IB2_PORT_AG, 0x1f);
++
++	if (is_multicast_ether_addr(dest_mac))
++		val |= EN75_FOE_IB2_MULTICAST;
++
++	/* Route entries keep no L4 ports; see EN75_PPE_TUPLE_PAD. */
++	ports_pad = EN75_PPE_TUPLE_PAD | (l4proto & 0xff);
++	if (type == EN75_PPE_PKT_TYPE_IPV4_ROUTE)
++		entry->ipv4.orig.ports = ports_pad;
++	if (type == EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T)
++		entry->ipv6.ports = ports_pad;
++
++	if (type >= EN75_PPE_PKT_TYPE_IPV4_DSLITE) {
++		entry->ipv6.ib2 = val;
++		l2 = &entry->ipv6.l2;
++	} else {
++		entry->ipv4.ib2 = val;
++		l2 = &entry->ipv4.l2;
++	}
++
++	l2->dest_mac_hi = get_unaligned_be32(dest_mac);
++	l2->w1 = FIELD_PREP(EN75_MAC_INFO_DEST_MAC_LO,
++			    get_unaligned_be16(dest_mac + 4));
++	l2->src_mac_hi = get_unaligned_be32(src_mac);
++	l2->w2 = FIELD_PREP(EN75_MAC_INFO_SRC_MAC_LO,
++			    get_unaligned_be16(src_mac + 4));
++
++	l2->w0 = FIELD_PREP(EN75_MAC_INFO_ETYPE,
++			    type >= EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T ?
++			    ETH_P_IPV6 : ETH_P_IP);
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_pse_port() - override the egress PSE port.
++ *
++ * Updates only the DEST_PORT field of ib2, leaving the rest of the entry as
++ * prepared. Used when the egress port is decided after en75_foe_entry_prepare().
++ */
++int en75_foe_entry_set_pse_port(struct en75_foe_entry *entry, u8 port)
++{
++	u32 *ib2 = en75_foe_entry_ib2(entry);
++
++	*ib2 &= ~EN75_FOE_IB2_DEST_PORT;
++	*ib2 |= FIELD_PREP(EN75_FOE_IB2_DEST_PORT, port);
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_ipv4_tuple() - set one side of an IPv4 flow's L3 tuple.
++ * @egress: false for the original (match) tuple, true for the NAT'd (rewrite)
++ *          tuple. The rewrite tuple only exists for HNAPT entries.
++ *
++ * Addresses and ports are passed in network byte order and stored in host
++ * order, as the hardware expects. Route entries store only the addresses.
++ */
++int en75_foe_entry_set_ipv4_tuple(struct en75_foe_entry *entry, bool egress,
++				  __be32 src_addr, __be16 src_port,
++				  __be32 dest_addr, __be16 dest_port)
++{
++	int type = en75_get_ib1_pkt_type(entry->ib1);
++	struct en75_ipv4_tuple *t;
++
++	switch (type) {
++	case EN75_PPE_PKT_TYPE_IPV4_HNAPT:
++		if (egress) {
++			t = &entry->ipv4.new;
++			break;
++		}
++		fallthrough;
++	case EN75_PPE_PKT_TYPE_IPV4_DSLITE:
++	case EN75_PPE_PKT_TYPE_IPV4_ROUTE:
++		t = &entry->ipv4.orig;
++		break;
++	default:
++		WARN_ON_ONCE(1);
++		return -EINVAL;
++	}
++
++	/* Build the tuple in host byte order. __en75_ppe_foe_commit() converts
++	 * the whole entry to the little-endian layout the engine reads.
++	 */
++	t->src_ip = be32_to_cpu(src_addr);
++	t->dest_ip = be32_to_cpu(dest_addr);
++
++	if (type == EN75_PPE_PKT_TYPE_IPV4_ROUTE)
++		return 0;
++
++	t->ports = ((u32)be16_to_cpu(src_port) << 16) | be16_to_cpu(dest_port);
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_ipv6_tuple() - set an IPv6 route flow's L3 tuple.
++ *
++ * Handles the 3-tuple (addresses only) and 5-tuple (addresses + ports)
++ * route types. dslite/6rd tunnel entries are not yet supported.
++ */
++int en75_foe_entry_set_ipv6_tuple(struct en75_foe_entry *entry,
++				  __be32 *src_addr, __be16 src_port,
++				  __be32 *dest_addr, __be16 dest_port)
++{
++	int type = en75_get_ib1_pkt_type(entry->ib1);
++	int i;
++
++	switch (type) {
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T:
++		entry->ipv6.ports = ((u32)be16_to_cpu(src_port) << 16) |
++				    be16_to_cpu(dest_port);
++		fallthrough;
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T:
++		for (i = 0; i < 4; i++) {
++			entry->ipv6.src_ip[i] = be32_to_cpu(src_addr[i]);
++			entry->ipv6.dest_ip[i] = be32_to_cpu(dest_addr[i]);
++		}
++		break;
++	default:
++		WARN_ON_ONCE(1);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_vlan() - push a VLAN tag onto the rewritten L2 header.
++ *
++ * Up to two stacked tags are supported. The VLAN-layer count in ib1 tracks how
++ * many tags are present; the second tag reuses the etype-as-protocol slot of
++ * the first, matching the hardware's egress encoding.
++ */
++int en75_foe_entry_set_vlan(struct en75_foe_entry *entry, int vid)
++{
++	struct en75_foe_mac_info *l2 = en75_foe_entry_l2(entry);
++
++	switch (FIELD_GET(EN75_FOE_IB1_BIND_VLAN_LAYER, entry->ib1)) {
++	case 0:
++		entry->ib1 |= EN75_FOE_IB1_BIND_VLAN_TAG |
++			      FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1);
++		l2->w0 |= FIELD_PREP(EN75_MAC_INFO_VLAN1, vid);
++		return 0;
++	case 1:
++		if (!(entry->ib1 & EN75_FOE_IB1_BIND_VLAN_TAG)) {
++			l2->w0 |= FIELD_PREP(EN75_MAC_INFO_VLAN1, vid) |
++				  FIELD_PREP(EN75_MAC_INFO_ETYPE, BIT(8));
++		} else {
++			l2->w1 |= FIELD_PREP(EN75_MAC_INFO_VLAN2, vid);
++			entry->ib1 += FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1);
++		}
++		return 0;
++	default:
++		return -ENOSPC;
++	}
++}
++
++/**
++ * en75_foe_entry_set_dsa() - egress a bound flow through a port of the MT7530
++ * behind the GDM.
++ *
++ * Same encoding as mtk_foe_entry_set_dsa(): the port bitmap goes into the
++ * etype slot and the engine emits it as the MTK special tag; a VLAN pushed
++ * afterwards moves into the tag's VLAN field.
++ */
++int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port)
++{
++	struct en75_foe_mac_info *l2 = en75_foe_entry_l2(entry);
++
++	l2->w0 &= ~EN75_MAC_INFO_ETYPE;
++	l2->w0 |= FIELD_PREP(EN75_MAC_INFO_ETYPE, BIT(port));
++
++	if (!(entry->ib1 & EN75_FOE_IB1_BIND_VLAN_LAYER))
++		entry->ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1);
++	else
++		l2->w0 |= FIELD_PREP(EN75_MAC_INFO_ETYPE, BIT(8));
++
++	entry->ib1 &= ~EN75_FOE_IB1_BIND_VLAN_TAG;
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_queue() - set the PSE QoS egress queue in ib2.
++ */
++int en75_foe_entry_set_queue(struct en75_foe_entry *entry, int queue)
++{
++	u32 *ib2 = en75_foe_entry_ib2(entry);
++
++	*ib2 &= ~EN75_FOE_IB2_QID;
++	*ib2 |= FIELD_PREP(EN75_FOE_IB2_QID, queue) | EN75_FOE_IB2_PSE_QOS;
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_set_pppoe() - mark the rewritten L2 header as PPPoE.
++ *
++ * Adds the PPPoE session id and flags the entry so the engine inserts a PPPoE
++ * session header on egress.
++ */
++int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid)
++{
++	struct en75_foe_mac_info *l2 = en75_foe_entry_l2(entry);
++
++	if (!(entry->ib1 & EN75_FOE_IB1_BIND_VLAN_LAYER) ||
++	    (entry->ib1 & EN75_FOE_IB1_BIND_VLAN_TAG)) {
++		l2->w0 &= ~EN75_MAC_INFO_ETYPE;
++		l2->w0 |= FIELD_PREP(EN75_MAC_INFO_ETYPE, ETH_P_PPP_SES);
++	}
++
++	entry->ib1 |= EN75_FOE_IB1_BIND_PPPOE;
++	l2->w2 |= FIELD_PREP(EN75_MAC_INFO_PPPOE_ID, sid);
++
++	return 0;
++}
++
++/**
++ * en75_foe_entry_hash() - FOE table index for an entry.
++ *
++ * Reproduces the vendor/mainline v1 hash so a flow lands in the same bucket
++ * the engine searches for its packets. Only the original (ingress) tuple
++ * participates. With hash_offset 2 the low bit selects one of two slots that
++ * share a bucket.
++ */
++u32 en75_foe_entry_hash(struct en75_foe_entry *entry)
++{
++	u32 hv1, hv2, hv3, hash;
++
++	switch (en75_get_ib1_pkt_type(entry->ib1)) {
++	case EN75_PPE_PKT_TYPE_IPV4_ROUTE:
++	case EN75_PPE_PKT_TYPE_IPV4_HNAPT:
++		hv1 = entry->ipv4.orig.ports;
++		hv2 = entry->ipv4.orig.dest_ip;
++		hv3 = entry->ipv4.orig.src_ip;
++		break;
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T:
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T:
++		hv1 = entry->ipv6.src_ip[3] ^ entry->ipv6.dest_ip[3];
++		hv1 ^= entry->ipv6.ports;
++		hv2 = entry->ipv6.src_ip[2] ^ entry->ipv6.dest_ip[2];
++		hv2 ^= entry->ipv6.dest_ip[0];
++		hv3 = entry->ipv6.src_ip[1] ^ entry->ipv6.dest_ip[1];
++		hv3 ^= entry->ipv6.src_ip[0];
++		break;
++	default:
++		WARN_ON_ONCE(1);
++		return EN75_PPE_ENTRIES - 1;
++	}
++
++	hash = (hv1 & hv2) | ((~hv1) & hv3);
++	hash = (hash >> 24) | ((hash & 0xffffff) << 8);
++	hash ^= hv1 ^ hv2 ^ hv3;
++	hash ^= hash >> 16;
++	hash <<= ffs(EN75_PPE_HASH_OFFSET) - 1;
++	hash &= EN75_PPE_ENTRIES - 1;
++
++	return hash;
++}
+--- /dev/null
++++ b/econet_ppe.h
+@@ -0,0 +1,269 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Packet Processing Engine (PPE) for the EcoNet EN751221/EN7528.
++ *
++ * The EN751221/EN7528 PPE is register- and FOE-entry-compatible with the
++ * MediaTek "netsys v1" PPE (mt7621 class): 80-byte FOE entries, 16384 entries,
++ * and the register block laid out at offset 0x200 within the PPE window that
++ * econet_eth.c maps as en751221_regs.ppe (0xBFB50C00).
++ */
++#ifndef ECONET_PPE_H
++#define ECONET_PPE_H
++
++#include <linux/bitfield.h>
++#include <linux/mutex.h>
++#include <linux/rhashtable.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++struct device;
++struct dentry;
++struct en75_eth;
++
++/* 1024 << 4 = 16384 entries, matching the vendor gPpeFoeNum. */
++#define EN75_PPE_ENTRIES_SHIFT		4
++#define EN75_PPE_ENTRIES		(1024 << EN75_PPE_ENTRIES_SHIFT)
++
++/* Register offsets, relative to the start of the ppe[] window. */
++#define EN75_PPE_GLO_CFG		0x200
++#define EN75_PPE_GLO_CFG_EN			BIT(0)
++#define EN75_PPE_GLO_CFG_IP4_L4_CS_DROP		BIT(2)
++#define EN75_PPE_GLO_CFG_IP4_CS_DROP		BIT(3)
++#define EN75_PPE_GLO_CFG_FLOW_DROP_UPDATE	BIT(9)
++#define EN75_PPE_GLO_CFG_BUSY			BIT(31)
++
++#define EN75_PPE_FLOW_CFG		0x204
++#define EN75_PPE_FLOW_CFG_IP4_TCP_FRAG		BIT(6)
++#define EN75_PPE_FLOW_CFG_IP4_UDP_FRAG		BIT(7)
++#define EN75_PPE_FLOW_CFG_IP6_3T_ROUTE		BIT(8)
++#define EN75_PPE_FLOW_CFG_IP6_5T_ROUTE		BIT(9)
++#define EN75_PPE_FLOW_CFG_IP6_6RD		BIT(10)
++#define EN75_PPE_FLOW_CFG_IP4_NAT		BIT(12)
++#define EN75_PPE_FLOW_CFG_IP4_NAPT		BIT(13)
++#define EN75_PPE_FLOW_CFG_IP4_DSLITE		BIT(14)
++/*
++ * Vendor (Airoha hw_nat) sets bit15 and bit16 in every FLOW_CFG write and in
++ * PpeSetFoeEbl (which masks the register down to *only* bit16 before writing,
++ * proving bit16 is the FOE-lookup / bind-hit "engine enable"). Mainline mtk
++ * never sets these because its netsys enables the engine differently; on
++ * EN751221 the search+punt path works without them but bound entries are never
++ * hit/forwarded until both are set. bit15 is always set alongside bit16.
++ */
++#define EN75_PPE_FLOW_CFG_UDP_IP4		BIT(15)
++#define EN75_PPE_FLOW_CFG_FOE_EBL		BIT(16)
++#define EN75_PPE_FLOW_CFG_IP4_NAT_FRAG		BIT(17)
++
++#define EN75_PPE_IP_PROTO_CHK		0x208
++#define EN75_PPE_IP_PROTO_CHK_IPV4		GENMASK(15, 0)
++#define EN75_PPE_IP_PROTO_CHK_IPV6		GENMASK(31, 16)
++
++/*
++ * Airoha-only "parse layer info" register (no mainline mtk equivalent). The
++ * vendor hw_nat writes it in PpeParseLayerInfo immediately after FLOW_CFG and
++ * it is the only PPE-block core-init register the vendor sets that our driver
++ * otherwise leaves at reset 0. Value taken verbatim from the vendor blob; its
++ * four bytes (04 2a 11 06) read as per-layer-type enables: IPv4 encap, IPv6
++ * encap, UDP, TCP.
++ */
++#define EN75_PPE_PARSE_LAYER_INFO	0x20c
++#define EN75_PPE_PARSE_LAYER_INFO_VAL	0x042a1106
++
++#define EN75_PPE_TB_CFG			0x21c
++#define EN75_PPE_TB_CFG_ENTRY_NUM		GENMASK(2, 0)
++#define EN75_PPE_TB_CFG_ENTRY_80B		BIT(3)
++#define EN75_PPE_TB_CFG_SEARCH_MISS		GENMASK(5, 4)
++#define EN75_PPE_TB_CFG_AGE_NON_L4		BIT(7)
++#define EN75_PPE_TB_CFG_AGE_UNBIND		BIT(8)
++#define EN75_PPE_TB_CFG_AGE_TCP			BIT(9)
++#define EN75_PPE_TB_CFG_AGE_UDP			BIT(10)
++#define EN75_PPE_TB_CFG_AGE_TCP_FIN		BIT(11)
++#define EN75_PPE_TB_CFG_KEEPALIVE		GENMASK(13, 12)
++#define EN75_PPE_TB_CFG_HASH_MODE		GENMASK(15, 14)
++#define EN75_PPE_TB_CFG_SCAN_MODE		GENMASK(17, 16)
++
++/* Field values (see mainline mtk_ppe_regs.h enums). */
++#define EN75_PPE_SCAN_MODE_CHECK_AGE		1
++#define EN75_PPE_KEEPALIVE_DISABLE		0
++#define EN75_PPE_SEARCH_MISS_ACTION_FORWARD_BUILD	3
++#define EN75_PPE_SEARCH_MISS_ACTION_FORWARD	2
++
++#define EN75_PPE_TB_USED		0x224
++
++#define EN75_PPE_TB_BASE		0x220
++
++#define EN75_PPE_BIND_RATE		0x228
++#define EN75_PPE_BIND_RATE_BIND			GENMASK(15, 0)
++#define EN75_PPE_BIND_RATE_PREBIND		GENMASK(31, 16)
++
++#define EN75_PPE_BIND_LIMIT0		0x22c
++#define EN75_PPE_BIND_LIMIT0_QUARTER		GENMASK(13, 0)
++#define EN75_PPE_BIND_LIMIT0_HALF		GENMASK(29, 16)
++
++#define EN75_PPE_BIND_LIMIT1		0x230
++#define EN75_PPE_BIND_LIMIT1_FULL		GENMASK(13, 0)
++#define EN75_PPE_BIND_LIMIT1_NON_L4		GENMASK(23, 16)
++
++#define EN75_PPE_KEEPALIVE		0x234
++
++#define EN75_PPE_UNBIND_AGE		0x238
++#define EN75_PPE_UNBIND_AGE_MIN_PACKETS		GENMASK(31, 16)
++#define EN75_PPE_UNBIND_AGE_DELTA		GENMASK(7, 0)
++
++#define EN75_PPE_BIND_AGE0		0x23c
++#define EN75_PPE_BIND_AGE0_DELTA_NON_L4		GENMASK(30, 16)
++#define EN75_PPE_BIND_AGE0_DELTA_UDP		GENMASK(14, 0)
++
++#define EN75_PPE_BIND_AGE1		0x240
++#define EN75_PPE_BIND_AGE1_DELTA_TCP_FIN	GENMASK(30, 16)
++#define EN75_PPE_BIND_AGE1_DELTA_TCP		GENMASK(14, 0)
++
++#define EN75_PPE_DEFAULT_CPU_PORT	0x248
++#define EN75_PPE_VPM_TPID		0x318
++
++/* 0x320 is a cache COMMAND register on EN751221 (vendor ppeCacheCmd_request):
++ * write an op with the REQ bit set, hardware clears REQ when done. 0x334 is
++ * the cache enable/config register; vendor PpeSetCacheEbl writes magic 0x33
++ * (enable + mode bits) for chip families 0x0007/0x0008.
++ */
++#define EN75_PPE_CACHE_CTL		0x320
++#define EN75_PPE_CACHE_CTL_REQ			BIT(8)
++#define EN75_PPE_CACHE_CTL_CLEAR_ALL		0x4100
++#define EN75_PPE_CACHE_EN		0x334
++#define EN75_PPE_CACHE_EN_EBL			BIT(0)
++#define EN75_PPE_CACHE_EN_MAGIC			0x33
++
++/* Frame-engine free-running timestamp offset (FE+0x10), drives FOE aging. */
++#define EN75_FE_FOE_TS			0x10
++
++/* PSE port numbers used as the FOE egress (ib2 DEST_PORT). */
++#define EN75_PPE_PSE_CPU_PORT		0
++#define EN75_PPE_PSE_GDM1_PORT		1
++#define EN75_PPE_PSE_GDM2_PORT		2
++
++#include "econet_foe.h"
++
++/** Per-PPE runtime state. */
++struct flow_cls_offload;
++
++/*
++ * Bring-up diagnostic counters, dumped by debugfs econet_eth/ppe/diag. Plain
++ * u32s: increments race harmlessly, this is inspection-only.
++ */
++enum en75_diag_id {
++	EN75_DIAG_RXC_CALL,
++	EN75_DIAG_RXC_NOPARSE,
++	EN75_DIAG_RXC_NOLK4,
++	EN75_DIAG_RXC_NOLK6,
++	EN75_DIAG_RXC_NOTPEND,
++	EN75_DIAG_RXC_BACKOFF,
++	EN75_DIAG_RXC_NOSLOT4,
++	EN75_DIAG_RXC_NOSLOT6,
++	EN75_DIAG_RXC_BOUND4,
++	EN75_DIAG_RXC_BOUND6,
++	EN75_DIAG_REPL_OK4,
++	EN75_DIAG_REPL_OK6,
++	EN75_DIAG_REPL_REJ_BASIC,
++	EN75_DIAG_REPL_REJ_ACT,
++	EN75_DIAG_REPL_REJ_ODEV,
++	EN75_DIAG_REPL_REJ_MAC,
++	EN75_DIAG_REPL_REJ_PORTS,
++	EN75_DIAG_COUNT,
++};
++struct en75_ppe {
++	struct en75_eth		*eth;
++	struct device		*dev;
++	/* GDM1's netdev: the wired egress the FOE forwards to. */
++	struct net_device	*ndev;
++	void __iomem		*base;
++	struct en75_foe_entry	*foe;
++	dma_addr_t		foe_phys;
++	struct dentry		*debugfs;
++	/* hash slot of the debug test-bind entry, or ~0u if none. */
++	u32			test_hash;
++	/* slot selected by debugfs foe_slot write. */
++	u32			debug_slot;
++	/* serialises TC flow offload replace/destroy/stats commands. */
++	struct mutex		offload_mutex;
++	/* cookie -> en75_flow_entry map for offloaded flows. */
++	struct rhashtable	flow_table;
++	bool			flow_table_ready;
++	/* devices offering indirect (bridge/VLAN) flow blocks. */
++	struct list_head	indr_block_list;
++	struct list_head	indr_block_cb_list;
++	/* serialises FOE table/cache writes between process and RX softirq. */
++	spinlock_t		foe_lock;
++	/* tuple -> en75_flow_entry map, drives the RX-hint commit. */
++	struct rhashtable	tuple_table;
++	bool			tuple_table_ready;
++	/* debugfs "diag" counters (en75_diag_show). */
++	u32			diag[EN75_DIAG_COUNT];
++	u32			diag_crsn[32];
++};
++
++/**
++ * en75_ppe_init() - allocate the FOE table and the PPE state.
++ * @eth:          owning ethernet device (for DMA device and FE timestamps).
++ * @base:         ioremapped base of the ppe[] register window.
++ * @debugfs_root: parent debugfs directory (econet_eth/) for the ppe/ subdir.
++ *
++ * Returns the PPE state on success or an ERR_PTR() on failure. The engine is
++ * not started here; call en75_ppe_start() afterwards.
++ */
++struct en75_ppe *en75_ppe_init(struct en75_eth *eth, void __iomem *base,
++			       struct dentry *debugfs_root);
++
++/** en75_ppe_start() - program the registers and enable the engine. */
++void en75_ppe_start(struct en75_ppe *ppe);
++
++/** en75_ppe_stop() - disable the engine (safe to call before module unload). */
++void en75_ppe_stop(struct en75_ppe *ppe);
++
++/* econet_ppe_debug.c: econet_eth/ppe/{foe,foe_slot,test_bind} debugfs files. */
++void en75_ppe_debugfs_init(struct en75_ppe *ppe, struct dentry *parent);
++
++/**
++ * en75_ppe_foe_commit() - publish a built FOE entry into the live table.
++ * @hash:  table index from en75_foe_entry_hash().
++ * @entry: fully built entry; its ib1 (state/static/timestamp) must be final.
++ *
++ * Writes the entry body before the information block so the engine never
++ * observes a half-written BIND entry, then flushes the FOE cache.
++ */
++void en75_ppe_foe_commit(struct en75_ppe *ppe, u32 hash,
++			 struct en75_foe_entry *entry);
++
++/** en75_ppe_foe_clear() - invalidate the live FOE entry at @hash. */
++void en75_ppe_foe_clear(struct en75_ppe *ppe, u32 hash);
++
++/*
++ * No-lock variants: the caller must hold ppe->foe_lock. Used by the offload
++ * code so the FOE write and the owning flow-entry state change are atomic
++ * against a concurrent RX-hint commit or teardown.
++ */
++void __en75_ppe_foe_commit(struct en75_ppe *ppe, u32 hash,
++			   struct en75_foe_entry *entry);
++void __en75_ppe_foe_clear(struct en75_ppe *ppe, u32 hash);
++
++/** en75_ppe_timestamp() - current frame-engine timestamp (BIND_TIMESTAMP bits). */
++u16 en75_ppe_timestamp(struct en75_ppe *ppe);
++
++/* nf_flowtable / TC flower offload (econet_ppe_offload.c). */
++int en75_ppe_offload_init(struct en75_ppe *ppe);
++void en75_ppe_offload_deinit(struct en75_ppe *ppe);
++int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct flow_cls_offload *cls);
++
++/**
++ * en75_ppe_offload_rx_commit() - bind a pending offloaded flow using the slot
++ * the hardware reported for a missed packet.
++ * @skb:     the received packet (UN_HIT); its ingress 5-tuple is the key.
++ * @hw_slot: the FOE slot the engine computed, from the RX descriptor.
++ *
++ * Called from the RX softirq. If a flow with this tuple was staged by a TC/
++ * flowtable REPLACE but not yet committed, its prebuilt entry is published at
++ * @hw_slot - the exact slot the engine will search - so subsequent packets hit.
++ */
++struct sk_buff;
++void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
++				u32 hw_slot);
++
++#endif /* ECONET_PPE_H */
+--- /dev/null
++++ b/econet_ppe.c
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Packet Processing Engine (PPE) core for the EcoNet EN751221/EN7528.
++ */
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++
++#include "econet_eth_pvt.h"
++#include "econet_ppe.h"
++
++#define EN75_PPE_WAIT_TIMEOUT_US	1000000
++#define EN75_PPE_CACHE_TIMEOUT_US	1000
++
++/*
++ * en75_rreg()/en75_wreg() (econet_eth_pvt.h) are the one place in the driver
++ * that knows how to do a plain 32-bit MMIO access; reuse them here instead
++ * of a second, PPE-local readl/writel wrapper.
++ */
++static inline u32 ppe_r32(struct en75_ppe *ppe, u32 reg)
++{
++	return en75_rreg((u32 __iomem *)(ppe->base + reg));
++}
++
++static inline void ppe_w32(struct en75_ppe *ppe, u32 reg, u32 val)
++{
++	en75_wreg(val, (u32 __iomem *)(ppe->base + reg));
++}
++
++static int ppe_wait_busy(struct en75_ppe *ppe)
++{
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(ppe->base + EN75_PPE_GLO_CFG, val,
++				 !(val & EN75_PPE_GLO_CFG_BUSY),
++				 20, EN75_PPE_WAIT_TIMEOUT_US);
++	if (ret)
++		dev_err(ppe->dev, "PPE table busy\n");
++
++	return ret;
++}
++
++static void en75_ppe_cache_clear(struct en75_ppe *ppe)
++{
++	u32 val;
++	int ret;
++
++	/*
++	 * Vendor PpeCleanCache751221 sequence: gate the cache off, issue the
++	 * clear-all command, wait for the REQ bit to self-clear, gate the
++	 * cache back on. Called under foe_lock (including softirq context),
++	 * so poll atomically.
++	 */
++	ppe_w32(ppe, EN75_PPE_CACHE_EN,
++		ppe_r32(ppe, EN75_PPE_CACHE_EN) & ~EN75_PPE_CACHE_EN_EBL);
++	ppe_w32(ppe, EN75_PPE_CACHE_CTL, EN75_PPE_CACHE_CTL_CLEAR_ALL);
++	ret = readl_poll_timeout_atomic(ppe->base + EN75_PPE_CACHE_CTL, val,
++					!(val & EN75_PPE_CACHE_CTL_REQ),
++					1, EN75_PPE_CACHE_TIMEOUT_US);
++	if (ret)
++		pr_warn_ratelimited("econet-eth: PPE cache clear timed out\n");
++	ppe_w32(ppe, EN75_PPE_CACHE_EN,
++		ppe_r32(ppe, EN75_PPE_CACHE_EN) | EN75_PPE_CACHE_EN_EBL);
++}
++
++void __en75_ppe_foe_commit(struct en75_ppe *ppe, u32 hash,
++			   struct en75_foe_entry *entry)
++{
++	struct en75_foe_entry *hwe = &ppe->foe[hash];
++	size_t i, words = sizeof(*hwe) / sizeof(u32);
++	const u32 *src = (const u32 *)entry;
++	u32 *dst = (u32 *)hwe;
++
++	/*
++	 * The FOE table is little-endian; convert every 32-bit word with
++	 * cpu_to_le32() so big-endian EN751221 and little-endian EN7528 share
++	 * one path. ib1 (word 0) holds the BIND state, so publish the body
++	 * words first and ib1 last: the engine must never see a BIND-state
++	 * entry whose body is half-written.
++	 */
++	for (i = 1; i < words; i++)
++		dst[i] = cpu_to_le32(src[i]);
++	wmb();
++	dst[0] = cpu_to_le32(src[0]);
++	dma_wmb();
++	en75_ppe_cache_clear(ppe);
++}
++
++void __en75_ppe_foe_clear(struct en75_ppe *ppe, u32 hash)
++{
++	u32 ib1 = le32_to_cpu(ppe->foe[hash].ib1);
++
++	ib1 &= ~EN75_FOE_IB1_STATE;
++	ppe->foe[hash].ib1 = cpu_to_le32(ib1);
++	dma_wmb();
++	en75_ppe_cache_clear(ppe);
++}
++
++void en75_ppe_foe_commit(struct en75_ppe *ppe, u32 hash,
++			 struct en75_foe_entry *entry)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	__en75_ppe_foe_commit(ppe, hash, entry);
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++}
++
++void en75_ppe_foe_clear(struct en75_ppe *ppe, u32 hash)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	__en75_ppe_foe_clear(ppe, hash);
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++}
++
++u16 en75_ppe_timestamp(struct en75_ppe *ppe)
++{
++	return en75_fe_foe_timestamp(ppe->eth) & EN75_FOE_IB1_BIND_TIMESTAMP;
++}
++
++struct en75_ppe *en75_ppe_init(struct en75_eth *eth, void __iomem *base,
++			       struct dentry *debugfs_root)
++{
++	struct device *dev = eth->dev;
++	struct en75_ppe *ppe;
++
++	ppe = devm_kzalloc(dev, sizeof(*ppe), GFP_KERNEL);
++	if (!ppe)
++		return ERR_PTR(-ENOMEM);
++
++	ppe->eth = eth;
++	ppe->dev = dev;
++	ppe->base = base;
++
++	ppe->foe = dmam_alloc_coherent(dev,
++				       EN75_PPE_ENTRIES * sizeof(*ppe->foe),
++				       &ppe->foe_phys, GFP_KERNEL);
++	if (!ppe->foe)
++		return ERR_PTR(-ENOMEM);
++
++	ppe->test_hash = ~0u;
++	spin_lock_init(&ppe->foe_lock);
++	mutex_init(&ppe->offload_mutex);
++	en75_ppe_debugfs_init(ppe, debugfs_root);
++
++	if (en75_ppe_offload_init(ppe))
++		dev_warn(dev, "flow offload table init failed\n");
++
++	return ppe;
++}
++
++void en75_ppe_start(struct en75_ppe *ppe)
++{
++	u32 val;
++
++	if (IS_ERR_OR_NULL(ppe))
++		return;
++
++	/* Point the engine at the (zeroed) FOE table. */
++	ppe_w32(ppe, EN75_PPE_TB_BASE, ppe->foe_phys);
++
++	val = EN75_PPE_TB_CFG_AGE_NON_L4 |
++	      EN75_PPE_TB_CFG_AGE_UNBIND |
++	      EN75_PPE_TB_CFG_AGE_TCP |
++	      EN75_PPE_TB_CFG_AGE_UDP |
++	      EN75_PPE_TB_CFG_AGE_TCP_FIN |
++	      /*
++	       * FORWARD_BUILD: on a search miss the engine auto-learns an
++	       * UNBIND entry at its true hash slot and punts the packet to
++	       * the CPU (crsn 0x0d/0x0e/0x0f). RX commit then matches that
++	       * UNBIND slot and upgrades it in-place to BIND.
++	       */
++	      FIELD_PREP(EN75_PPE_TB_CFG_SEARCH_MISS,
++			 EN75_PPE_SEARCH_MISS_ACTION_FORWARD_BUILD) |
++	      FIELD_PREP(EN75_PPE_TB_CFG_KEEPALIVE,
++			 EN75_PPE_KEEPALIVE_DISABLE) |
++	      FIELD_PREP(EN75_PPE_TB_CFG_HASH_MODE, 1) |
++	      /* Do NOT set bit16: unlike mtk netsys there is no SCAN_MODE
++	       * field at [17:16] on EN751221. Vendor hw_nat programs the FOE
++	       * entry size as bit16/bit3 = 1/0 (32B), 0/0 (64B), 0/1 (80B).
++	       * Setting bit16 together with ENTRY_80B made the engine walk the
++	       * table with a 64-byte stride while the driver wrote 80-byte
++	       * slots, so driver BINDs were never hit (only 0d/0e/0f, no 16).
++	       */
++	      FIELD_PREP(EN75_PPE_TB_CFG_ENTRY_NUM, EN75_PPE_ENTRIES_SHIFT) |
++	      EN75_PPE_TB_CFG_ENTRY_80B;
++	ppe_w32(ppe, EN75_PPE_TB_CFG, val);
++
++	ppe_w32(ppe, EN75_PPE_IP_PROTO_CHK,
++		EN75_PPE_IP_PROTO_CHK_IPV4 | EN75_PPE_IP_PROTO_CHK_IPV6);
++
++	/* Enable the FOE cache; the table is freshly zeroed so nothing is
++	 * stale to flush.
++	 */
++	ppe_w32(ppe, EN75_PPE_CACHE_EN, EN75_PPE_CACHE_EN_MAGIC);
++
++	val = EN75_PPE_FLOW_CFG_IP6_3T_ROUTE |
++	      EN75_PPE_FLOW_CFG_IP6_5T_ROUTE |
++	      EN75_PPE_FLOW_CFG_IP6_6RD |
++	      EN75_PPE_FLOW_CFG_IP4_NAT |
++	      EN75_PPE_FLOW_CFG_IP4_NAPT |
++	      EN75_PPE_FLOW_CFG_IP4_DSLITE |
++	      EN75_PPE_FLOW_CFG_IP4_NAT_FRAG |
++	      EN75_PPE_FLOW_CFG_IP4_TCP_FRAG |
++	      EN75_PPE_FLOW_CFG_IP4_UDP_FRAG |
++	      EN75_PPE_FLOW_CFG_UDP_IP4 |
++	      EN75_PPE_FLOW_CFG_FOE_EBL;
++	ppe_w32(ppe, EN75_PPE_FLOW_CFG, val);
++
++	/* Airoha vendor sets this alongside FLOW_CFG (PpeParseLayerInfo). */
++	ppe_w32(ppe, EN75_PPE_PARSE_LAYER_INFO, EN75_PPE_PARSE_LAYER_INFO_VAL);
++
++	val = FIELD_PREP(EN75_PPE_UNBIND_AGE_MIN_PACKETS, 1000) |
++	      FIELD_PREP(EN75_PPE_UNBIND_AGE_DELTA, 3);
++	ppe_w32(ppe, EN75_PPE_UNBIND_AGE, val);
++
++	val = FIELD_PREP(EN75_PPE_BIND_AGE0_DELTA_UDP, 12) |
++	      FIELD_PREP(EN75_PPE_BIND_AGE0_DELTA_NON_L4, 1);
++	ppe_w32(ppe, EN75_PPE_BIND_AGE0, val);
++
++	val = FIELD_PREP(EN75_PPE_BIND_AGE1_DELTA_TCP_FIN, 1) |
++	      FIELD_PREP(EN75_PPE_BIND_AGE1_DELTA_TCP, 7);
++	ppe_w32(ppe, EN75_PPE_BIND_AGE1, val);
++
++	val = EN75_PPE_BIND_LIMIT0_QUARTER | EN75_PPE_BIND_LIMIT0_HALF;
++	ppe_w32(ppe, EN75_PPE_BIND_LIMIT0, val);
++
++	val = EN75_PPE_BIND_LIMIT1_FULL |
++	      FIELD_PREP(EN75_PPE_BIND_LIMIT1_NON_L4, 1);
++	ppe_w32(ppe, EN75_PPE_BIND_LIMIT1, val);
++
++	val = FIELD_PREP(EN75_PPE_BIND_RATE_BIND, 30) |
++	      FIELD_PREP(EN75_PPE_BIND_RATE_PREBIND, 1);
++	ppe_w32(ppe, EN75_PPE_BIND_RATE, val);
++
++	val = EN75_PPE_GLO_CFG_EN |
++	      EN75_PPE_GLO_CFG_IP4_L4_CS_DROP |
++	      EN75_PPE_GLO_CFG_IP4_CS_DROP |
++	      EN75_PPE_GLO_CFG_FLOW_DROP_UPDATE;
++	ppe_w32(ppe, EN75_PPE_GLO_CFG, val);
++
++	/*
++	 * Default CPU port for punted (unbound / miss) traffic. Vendor writes
++	 * 0x500 here from three separate code paths (SetGdmaFwd / force-port);
++	 * we previously wrote 0, which also selected the CPU but did not match
++	 * the vendor's PSE egress port encoding used when a bound flow hits.
++	 */
++	ppe_w32(ppe, EN75_PPE_VPM_TPID, ETH_P_8021Q);
++	ppe_w32(ppe, EN75_PPE_DEFAULT_CPU_PORT, 0x500);
++
++	ppe_wait_busy(ppe);
++
++	dev_info(ppe->dev,
++		 "PPE enabled: %u FOE entries @ %pad, GLO_CFG=%#x TB_CFG=%#x\n",
++		 EN75_PPE_ENTRIES, &ppe->foe_phys,
++		 ppe_r32(ppe, EN75_PPE_GLO_CFG),
++		 ppe_r32(ppe, EN75_PPE_TB_CFG));
++}
++
++void en75_ppe_stop(struct en75_ppe *ppe)
++{
++	if (IS_ERR_OR_NULL(ppe))
++		return;
++
++	en75_ppe_offload_deinit(ppe);
++
++	debugfs_remove_recursive(ppe->debugfs);
++	ppe->debugfs = NULL;
++
++	ppe_w32(ppe, EN75_PPE_CACHE_EN,
++		ppe_r32(ppe, EN75_PPE_CACHE_EN) & ~EN75_PPE_CACHE_EN_EBL);
++	ppe_w32(ppe, EN75_PPE_GLO_CFG, 0);
++	ppe_wait_busy(ppe);
++}
+--- /dev/null
++++ b/econet_ppe_debug.c
+@@ -0,0 +1,258 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PPE/FOE debugfs introspection and test-bind facility, split out of
++ * econet_ppe.c so the functional bring-up code isn't interleaved with
++ * debug-only dumping (matches the existing split between econet_eth.c and
++ * econet_eth_debug.c for the QDMA side).
++ */
++#include <linux/debugfs.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/if_ether.h>
++#include <linux/in.h>
++#include <linux/kernel.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++#include "econet_eth_pvt.h"
++#include "econet_ppe.h"
++
++static const char *foe_state_name(u32 s)
++{
++	static const char * const n[] = { "invalid", "unbind", "bind", "fin" };
++
++	return n[s & 0x3];
++}
++
++static const char *foe_pkt_type_name(u32 t)
++{
++	switch (t) {
++	case EN75_PPE_PKT_TYPE_IPV4_HNAPT:	return "ipv4-hnapt";
++	case EN75_PPE_PKT_TYPE_IPV4_ROUTE:	return "ipv4-route";
++	case EN75_PPE_PKT_TYPE_BRIDGE:		return "bridge";
++	case EN75_PPE_PKT_TYPE_IPV4_DSLITE:	return "ipv4-dslite";
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T:	return "ipv6-route-3t";
++	case EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T:	return "ipv6-route-5t";
++	case EN75_PPE_PKT_TYPE_IPV6_6RD:	return "ipv6-6rd";
++	default:				return "?";
++	}
++}
++
++static int en75_ppe_foe_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++	unsigned int counts[4] = { 0 };
++	unsigned int i, shown = 0;
++
++	for (i = 0; i < EN75_PPE_ENTRIES; i++) {
++		u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++
++		counts[FIELD_GET(EN75_FOE_IB1_STATE, ib1)]++;
++	}
++
++	seq_printf(m, "FOE table @ %pad, %u entries\n",
++		   &ppe->foe_phys, EN75_PPE_ENTRIES);
++	seq_printf(m, "states: invalid=%u unbind=%u bind=%u fin=%u\n",
++		   counts[EN75_FOE_STATE_INVALID], counts[EN75_FOE_STATE_UNBIND],
++		   counts[EN75_FOE_STATE_BIND], counts[EN75_FOE_STATE_FIN]);
++
++	for (i = 0; i < EN75_PPE_ENTRIES; i++) {
++		u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++		u32 state = FIELD_GET(EN75_FOE_IB1_STATE, ib1);
++		u32 type = FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, ib1);
++
++		if (state == EN75_FOE_STATE_INVALID)
++			continue;
++		if (shown++ >= 64) {
++			seq_puts(m, "... (truncated)\n");
++			break;
++		}
++		seq_printf(m, "  [%5u] %-6s %-13s ib1=%08x", i,
++			   foe_state_name(state), foe_pkt_type_name(type), ib1);
++		if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
++		    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
++			struct en75_foe_ipv4 *e = &ppe->foe[i].ipv4;
++
++			seq_printf(m, " orig sip=%08x dip=%08x ports=%08x",
++				   le32_to_cpu(e->orig.src_ip),
++				   le32_to_cpu(e->orig.dest_ip),
++				   le32_to_cpu(e->orig.ports));
++		}
++		seq_putc(m, '\n');
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(en75_ppe_foe);
++
++static void en75_ppe_foe_dump_slot(struct seq_file *m, struct en75_ppe *ppe, u32 i)
++{
++	u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++	u32 state = FIELD_GET(EN75_FOE_IB1_STATE, ib1);
++	u32 type = FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, ib1);
++	struct en75_foe_ipv4 *e;
++
++	if (i >= EN75_PPE_ENTRIES) {
++		seq_printf(m, "slot %u: out of range (max %u)\n",
++			   i, EN75_PPE_ENTRIES - 1);
++		return;
++	}
++
++	seq_printf(m, "[%5u] %-6s %-13s ib1=%08x\n", i,
++		   foe_state_name(state), foe_pkt_type_name(type), ib1);
++	if (state == EN75_FOE_STATE_INVALID) {
++		seq_puts(m, "(entry invalid)\n");
++		return;
++	}
++
++	if (type != EN75_PPE_PKT_TYPE_IPV4_HNAPT &&
++	    type != EN75_PPE_PKT_TYPE_IPV4_ROUTE)
++		return;
++
++	e = &ppe->foe[i].ipv4;
++	seq_printf(m, " orig sip=%08x dip=%08x ports=%08x\n",
++		   le32_to_cpu(e->orig.src_ip), le32_to_cpu(e->orig.dest_ip),
++		   le32_to_cpu(e->orig.ports));
++	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT)
++		seq_printf(m, " new  sip=%08x dip=%08x ports=%08x ib2=%08x\n",
++			   le32_to_cpu(e->new.src_ip), le32_to_cpu(e->new.dest_ip),
++			   le32_to_cpu(e->new.ports), le32_to_cpu(e->ib2));
++
++	{
++		const u32 *raw = (const u32 *)&ppe->foe[i];
++		u32 w11 = le32_to_cpu(READ_ONCE(raw[11]));
++		u32 w12 = le32_to_cpu(READ_ONCE(raw[12]));
++		u32 w13 = le32_to_cpu(READ_ONCE(raw[13]));
++		u32 w14 = le32_to_cpu(READ_ONCE(raw[14]));
++		u32 w15 = le32_to_cpu(READ_ONCE(raw[15]));
++		u8 dst[ETH_ALEN] = {
++			w12 >> 24, w12 >> 16, w12 >> 8, w12,
++			w13 >> 24, w13 >> 16,
++		};
++		u8 src[ETH_ALEN] = {
++			w14 >> 24, w14 >> 16, w14 >> 8, w14,
++			w15 >> 24, w15 >> 16,
++		};
++
++		seq_printf(m, " l2raw w11=%08x w12=%08x w13=%08x w14=%08x w15=%08x\n",
++			   w11, w12, w13, w14, w15);
++		seq_printf(m, " l2dec dst=%pM src=%pM etype=%04x vlan1=%u vlan2=%u pppoe=%04x\n",
++			   dst, src, w11 >> 16, w11 & 0xffff,
++			   w13 & 0xffff, w15 & 0xffff);
++	}
++}
++
++static int en75_ppe_foe_slot_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++
++	en75_ppe_foe_dump_slot(m, ppe, READ_ONCE(ppe->debug_slot));
++	return 0;
++}
++
++static ssize_t en75_ppe_foe_slot_write(struct file *file,
++				       const char __user *ubuf,
++				       size_t len, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct en75_ppe *ppe = m->private;
++	char buf[16] = {};
++	unsigned long val;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++
++	if (kstrtoul(buf, 0, &val) || val >= EN75_PPE_ENTRIES)
++		return -EINVAL;
++
++	WRITE_ONCE(ppe->debug_slot, val);
++	return len;
++}
++
++static int en75_ppe_foe_slot_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, en75_ppe_foe_slot_show, inode->i_private);
++}
++
++static const struct file_operations en75_ppe_foe_slot_fops = {
++	.open		= en75_ppe_foe_slot_open,
++	.read		= seq_read,
++	.write		= en75_ppe_foe_slot_write,
++	.llseek		= seq_lseek,
++	.release	= single_release,
++};
++
++/*
++ * Debug facility: bind one synthetic, STATIC IPv4 HNAPT entry whose egress
++ * PSE port is the CPU. The tuple uses RFC5737 TEST-NET addresses so it can
++ * never match real traffic; the entry exists only to prove the commit path
++ * (table write, hash, cache flush, persistence) end to end. A matching packet
++ * would surface as crsn HIT_BIND_FORCE_CPU(0x16) without leaving the CPU path,
++ * so there is no forwarding risk. `echo 1` binds, `echo 0` invalidates.
++ */
++static ssize_t en75_ppe_test_bind_write(struct file *file,
++					const char __user *ubuf,
++					size_t len, loff_t *off)
++{
++	static const u8 smac[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 0x01 };
++	static const u8 dmac[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 0x02 };
++	struct en75_ppe *ppe = file->private_data;
++	struct en75_foe_entry e;
++	char buf[4] = {};
++	u32 hash;
++
++	if (copy_from_user(buf, ubuf, min(len, sizeof(buf) - 1)))
++		return -EFAULT;
++
++	if (buf[0] == '0') {
++		if (ppe->test_hash != ~0u) {
++			en75_ppe_foe_clear(ppe, ppe->test_hash);
++			ppe->test_hash = ~0u;
++		}
++		return len;
++	}
++
++	/* QDMA0_CPU (PSE port 0) keeps the bound packet on the CPU path. */
++	en75_foe_entry_prepare(&e, EN75_PPE_PKT_TYPE_IPV4_HNAPT, IPPROTO_TCP,
++			       0, smac, dmac);
++	en75_foe_entry_set_ipv4_tuple(&e, false,
++				      cpu_to_be32(0xc0000201), cpu_to_be16(1234),
++				      cpu_to_be32(0xc0000202), cpu_to_be16(5678));
++	en75_foe_entry_set_ipv4_tuple(&e, true,
++				      cpu_to_be32(0xc6336401), cpu_to_be16(1234),
++				      cpu_to_be32(0xc0000202), cpu_to_be16(5678));
++	e.ib1 |= EN75_FOE_IB1_STATIC;
++
++	hash = en75_foe_entry_hash(&e);
++	en75_ppe_foe_commit(ppe, hash, &e);
++	ppe->test_hash = hash;
++
++	dev_info(ppe->dev, "test_bind: static HNAPT entry committed at hash %u\n",
++		 hash);
++	return len;
++}
++
++static const struct file_operations en75_ppe_test_bind_fops = {
++	.open	= simple_open,
++	.write	= en75_ppe_test_bind_write,
++	.llseek	= default_llseek,
++};
++
++/**
++ * en75_ppe_debugfs_init() - create the econet_eth/ppe/ debugfs directory.
++ *
++ * Always built in, like the rest of this driver's debugfs support (see
++ * econet_eth_debug.c) -- there is no Kconfig symbol gating it, debugfs's own
++ * CONFIG_DEBUG_FS already governs whether any of it is reachable.
++ */
++void en75_ppe_debugfs_init(struct en75_ppe *ppe, struct dentry *parent)
++{
++	ppe->debugfs = debugfs_create_dir("ppe", parent);
++	debugfs_create_file("foe", 0444, ppe->debugfs, ppe, &en75_ppe_foe_fops);
++	debugfs_create_file("test_bind", 0200, ppe->debugfs, ppe,
++			    &en75_ppe_test_bind_fops);
++	debugfs_create_file("foe_slot", 0644, ppe->debugfs, ppe,
++			    &en75_ppe_foe_slot_fops);
++}
+--- /dev/null
++++ b/econet_ppe_offload.c
+@@ -0,0 +1,1202 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * nf_flowtable / TC flower offload glue for the EcoNet PPE (EN751221/EN7528).
++ *
++ * Ported from the mainline mtk_ppe_offload.c (Felix Fietkau), trimmed to the
++ * netsys-v1 FOE table format both chips implement, with DSA conduit/port
++ * offloading and no netsys-v2 fields. A flow offered by the kernel flowtable
++ * is translated into an 80-byte FOE entry with the econet_foe.c builders and
++ * committed into the live table.
++ *
++ * Commit is deferred to the RX path: REPLACE stages the prebuilt entry (keyed
++ * by its ingress 5-tuple); when a real packet for that flow misses (UN_HIT)
++ * the RX path calls en75_ppe_offload_rx_commit() with the slot the hardware
++ * reported in the descriptor, and the entry is published there - exactly where
++ * the engine will look it up.
++ */
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/err.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <net/dsa.h>
++#include <linux/if_vlan.h>
++#include <linux/mutex.h>
++#include <linux/rhashtable.h>
++#include <linux/seq_file.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++
++#include "econet_ppe.h"
++
++/*
++ * Host-side scratch space populated while parsing a TC flower rule. Never
++ * written to DMA directly: addresses and ports stay in network byte order here
++ * and are converted into host-order u32 FOE words by econet_foe.c before
++ * __en75_ppe_foe_commit() byte-swaps each word into the LE FOE table.
++ */
++struct en75_flow_data {
++	struct ethhdr eth;
++
++	union {
++		struct {
++			__be32 src_addr;
++			__be32 dst_addr;
++		} v4;
++
++		struct {
++			struct in6_addr src_addr;
++			struct in6_addr dst_addr;
++		} v6;
++	};
++
++	__be16 src_port;
++	__be16 dst_port;
++
++	u16 vlan_in;
++
++	struct {
++		struct {
++			u16 id;
++			__be16 proto;
++		} vlans[2];
++		u8 num;
++	} vlan;
++	struct {
++		u16 sid;
++		u8 num;
++	} pppoe;
++};
++
++/* Ingress 5-tuple key, in network byte order; fully zeroed before use so
++ * the trailing pad is deterministic for the rhashtable memcmp.
++ */
++struct en75_flow_tuple {
++	__be32 src[4];		/* v4 in [0] */
++	__be32 dst[4];
++	__be16 sport;
++	__be16 dport;
++	u8 is_v6;
++	u8 l4proto;
++	u8 pad[2];
++};
++
++enum en75_flow_state {
++	EN75_FLOW_INVALID = 0,	/* should never exist; catches a missed init */
++	EN75_FLOW_PENDING,	/* staged, awaiting the hardware slot */
++	EN75_FLOW_COMMITTED,	/* published at ->hash */
++	EN75_FLOW_DEAD,		/* torn down; awaiting RCU free */
++};
++
++struct en75_flow_entry {
++	struct rhash_head node;		/* keyed by cookie */
++	struct rhash_head tuple_node;	/* keyed by tuple */
++	struct rcu_head rcu;
++	unsigned long cookie;
++	struct en75_flow_tuple tuple;
++	struct en75_foe_entry foe;	/* prebuilt; committed lazily by RX */
++	u32 hash;			/* slot, valid once COMMITTED */
++	enum en75_flow_state state;
++	unsigned long last_scan;	/* jiffies of last engine-slot scan */
++	unsigned long last_used;	/* jiffies of last observed hw activity */
++	u16 last_ts;			/* last observed FOE BIND_TIMESTAMP */
++};
++
++static const struct rhashtable_params en75_flow_ht_params = {
++	.head_offset = offsetof(struct en75_flow_entry, node),
++	.key_offset = offsetof(struct en75_flow_entry, cookie),
++	.key_len = sizeof(unsigned long),
++	.automatic_shrinking = true,
++};
++
++static const struct rhashtable_params en75_tuple_ht_params = {
++	.head_offset = offsetof(struct en75_flow_entry, tuple_node),
++	.key_offset = offsetof(struct en75_flow_entry, tuple),
++	.key_len = sizeof(struct en75_flow_tuple),
++	.automatic_shrinking = true,
++};
++
++static void
++en75_flow_tuple_from_data(struct en75_flow_tuple *t, u16 addr_type,
++			  u8 l4proto, const struct en75_flow_data *data)
++{
++	memset(t, 0, sizeof(*t));
++	t->l4proto = l4proto;
++	t->sport = data->src_port;
++	t->dport = data->dst_port;
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++		t->is_v6 = 1;
++		memcpy(t->src, &data->v6.src_addr, sizeof(t->src));
++		memcpy(t->dst, &data->v6.dst_addr, sizeof(t->dst));
++	} else {
++		t->src[0] = data->v4.src_addr;
++		t->dst[0] = data->v4.dst_addr;
++	}
++}
++
++/* Parse the ingress 5-tuple straight from a received frame (post-VLAN). */
++static void
++en75_flow_tuple_from_skb(struct en75_flow_tuple *t, struct sk_buff *skb,
++			 bool mtk_tag)
++{
++	const u8 *data = skb->data;
++	unsigned int l2 = ETH_HLEN;
++	__be16 proto;
++
++	memset(t, 0, sizeof(*t));
++
++	if (skb->len < ETH_HLEN)
++		return;
++	proto = ((const struct ethhdr *)data)->h_proto;
++
++	/* Behind a DSA switch the 4-byte MTK tag sits where the EtherType
++	 * would be; the real EtherType follows it. */
++	if (mtk_tag) {
++		if (skb->len < ETH_HLEN + 4)
++			return;
++		proto = *(const __be16 *)(data + ETH_HLEN + 2);
++		l2 += 4;
++	}
++	while (proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) {
++		if (skb->len < l2 + VLAN_HLEN)
++			return;
++		proto = *(const __be16 *)(data + l2 + 2);
++		l2 += VLAN_HLEN;
++	}
++
++	/* PPPoE session frames (WAN side): a 6-byte session header followed by a
++	 * 2-byte PPP protocol id, then the inner IP packet. The engine parses
++	 * these and learns the inner 5-tuple, so the staged reply-direction entry
++	 * is keyed on the *decapsulated* tuple. Without this the download (reply)
++	 * direction never matches and never binds, which is the bulk of traffic. */
++	if (proto == htons(ETH_P_PPP_SES)) {
++		__be16 ppp;
++
++		if (skb->len < l2 + 8)
++			return;
++		ppp = *(const __be16 *)(data + l2 + 6);
++		l2 += 8;
++		if (ppp == htons(0x0021))		/* PPP_IP */
++			proto = htons(ETH_P_IP);
++		else if (ppp == htons(0x0057))		/* PPP_IPV6 */
++			proto = htons(ETH_P_IPV6);
++		else
++			return;
++	}
++
++	if (proto == htons(ETH_P_IP)) {
++		const struct iphdr *iph = (const struct iphdr *)(data + l2);
++		const __be16 *ports;
++		unsigned int ihl;
++
++		if (skb->len < l2 + sizeof(*iph))
++			return;
++		ihl = iph->ihl * 4;
++		if (ihl < sizeof(*iph) || skb->len < l2 + ihl + 4)
++			return;
++		if (iph->protocol != IPPROTO_TCP &&
++		    iph->protocol != IPPROTO_UDP)
++			return;
++		ports = (const __be16 *)((const u8 *)iph + ihl);
++		t->l4proto = iph->protocol;
++		t->src[0] = iph->saddr;
++		t->dst[0] = iph->daddr;
++		t->sport = ports[0];
++		t->dport = ports[1];
++	} else if (proto == htons(ETH_P_IPV6)) {
++		const struct ipv6hdr *ip6 =
++			(const struct ipv6hdr *)(data + l2);
++		const __be16 *ports = (const __be16 *)(ip6 + 1);
++
++		if (skb->len < l2 + sizeof(*ip6) + 4)
++			return;
++		if (ip6->nexthdr != IPPROTO_TCP &&
++		    ip6->nexthdr != IPPROTO_UDP)
++			return;
++		t->is_v6 = 1;
++		t->l4proto = ip6->nexthdr;
++		memcpy(t->src, &ip6->saddr, sizeof(t->src));
++		memcpy(t->dst, &ip6->daddr, sizeof(t->dst));
++		t->sport = ports[0];
++		t->dport = ports[1];
++	}
++}
++
++/*
++ * Apply one eth-header rewrite action into the 14-byte L2 scratch buffer.
++ *
++ * nf_flow_table_offload encodes the new MAC addresses as four fixed actions
++ * whose value/mask are host u32s laid out for a LITTLE-ENDIAN CPU (e.g. for
++ * dst[4:6] it does `val = val16; mask = ~0x0000ffff`). The upstream mtk
++ * byte-copy only reproduces that on LE; on this big-endian MIPS the two
++ * 2-byte halves (dst MAC[4:6] and src MAC[0:2]) came out zero, leaving a bogus
++ * next-hop MAC so bound flows never forwarded. Decode each action by its mask
++ * and place the correct native bytes explicitly. (BE target only: this driver
++ * is EN751221-specific, always big-endian.)
++ */
++static void
++en75_flow_offload_mangle_eth(const struct flow_action_entry *act, void *eth)
++{
++	if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
++		/*
++		 * Little-endian (EN7528): the encoding matches the CPU, so the
++		 * upstream mtk_flow_offload_mangle_eth() byte copy is right.
++		 */
++		const void *src = &act->mangle.val;
++		void *dest = eth + act->mangle.offset;
++
++		if (act->mangle.offset > 8)
++			return;
++
++		if (act->mangle.mask == 0xffff) {
++			src += 2;
++			dest += 2;
++		}
++
++		memcpy(dest, src, act->mangle.mask ? 2 : 4);
++		return;
++	}
++
++	{
++		const u8 *vb = (const u8 *)&act->mangle.val;
++		u8 *e = (u8 *)eth;
++
++		switch (act->mangle.mask) {
++		case 0x00000000:
++			/* Full word: dst[0:4] (off 0) or src[2:6] (off 8). */
++			if (act->mangle.offset <= 8)
++				memcpy(e + act->mangle.offset, vb, 4);
++			break;
++		case 0xffff0000:
++			/* dst MAC[4:6] -> eth[4:6] */
++			memcpy(e + 4, vb + 2, 2);
++			break;
++		case 0x0000ffff:
++			/* src MAC[0:2] -> eth[6:8] */
++			memcpy(e + 6, vb, 2);
++			break;
++		default:
++			/*
++			 * nf_flow_table_offload only ever emits the three
++			 * masks above for an ETH mangle; anything else means
++			 * its encoding changed underneath us.
++			 */
++			WARN_ON_ONCE(1);
++			break;
++		}
++	}
++}
++
++/*
++ * act->mangle.mask marks the bits that are PRESERVED, not the bits being
++ * written (standard pedit/flow_action convention: new = (old & mask) |
++ * (val & ~mask)) - so mask == ~htonl(0xffff) (preserve the upper/src-port
++ * half) means this mangle is replacing dst_port, and vice versa. val is
++ * ntohl()'d once up front so val's high 16 bits are always src_port and
++ * the low 16 are always dst_port, regardless of which half the mask says
++ * to replace.
++ */
++static int
++en75_flow_mangle_ports(const struct flow_action_entry *act,
++		       struct en75_flow_data *data)
++{
++	u32 val = ntohl(act->mangle.val);
++
++	switch (act->mangle.offset) {
++	case 0:
++		if (act->mangle.mask == ~htonl(0xffff))
++			data->dst_port = cpu_to_be16(val);
++		else
++			data->src_port = cpu_to_be16(val >> 16);
++		break;
++	case 2:
++		data->dst_port = cpu_to_be16(val);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int
++en75_flow_mangle_ipv4(const struct flow_action_entry *act,
++		      struct en75_flow_data *data)
++{
++	__be32 *dest;
++
++	switch (act->mangle.offset) {
++	case offsetof(struct iphdr, saddr):
++		dest = &data->v4.src_addr;
++		break;
++	case offsetof(struct iphdr, daddr):
++		dest = &data->v4.dst_addr;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	memcpy(dest, &act->mangle.val, sizeof(u32));
++
++	return 0;
++}
++
++static int
++en75_flow_set_ipv4_addr(struct en75_foe_entry *foe, struct en75_flow_data *data,
++			bool egress)
++{
++	return en75_foe_entry_set_ipv4_tuple(foe, egress,
++					     data->v4.src_addr, data->src_port,
++					     data->v4.dst_addr, data->dst_port);
++}
++
++/*
++ * A flow leaving through a port of the MT7530 behind our GDM is offered on the
++ * DSA user netdev. Resolve it to the conduit and return the switch port, as
++ * mtk_flow_get_dsa_port() does, or -ENODEV if @dev is not such a port.
++ */
++static int en75_flow_get_dsa_port(struct net_device **dev)
++{
++	struct dsa_port *dp;
++
++	if (!IS_ENABLED(CONFIG_NET_DSA) || !*dev)
++		return -ENODEV;
++
++	dp = dsa_port_from_netdev(*dev);
++	if (IS_ERR(dp))
++		return -ENODEV;
++
++	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK)
++		return -ENODEV;
++
++	*dev = dsa_port_to_conduit(dp);
++
++	return dp->index;
++}
++
++static int
++en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct en75_flow_data data = {};
++	struct en75_flow_tuple keytuple;
++	struct net_device *odev = NULL;
++	struct flow_action_entry *act;
++	struct en75_flow_entry *entry;
++	struct en75_foe_entry foe;
++	int offload_type = 0;
++	u16 addr_type = 0;
++	int dsa_port;
++	int err = 0;
++	u8 l4proto = 0;
++	int i;
++
++	if (rhashtable_lookup(&ppe->flow_table, &f->cookie, en75_flow_ht_params))
++		return -EEXIST;
++
++	/* The flowtable always tags the rule with the ingress meta key. */
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++		return -EOPNOTSUPP;
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++		struct flow_match_control match;
++
++		flow_rule_match_control(rule, &match);
++		addr_type = match.key->addr_type;
++
++		if (flow_rule_has_control_flags(match.mask->flags,
++						f->common.extack)) {
++			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++			return -EOPNOTSUPP;
++		}
++	} else {
++		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++		return -EOPNOTSUPP;
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
++		struct flow_match_basic match;
++
++		flow_rule_match_basic(rule, &match);
++		l4proto = match.key->ip_proto;
++	} else {
++		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++		return -EOPNOTSUPP;
++	}
++
++	switch (addr_type) {
++	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
++		offload_type = EN75_PPE_PKT_TYPE_IPV4_HNAPT;
++		break;
++	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
++		offload_type = EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T;
++		break;
++	default:
++		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
++		return -EOPNOTSUPP;
++	}
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
++				en75_flow_offload_mangle_eth(act, &data.eth);
++			break;
++		case FLOW_ACTION_REDIRECT:
++			odev = act->dev;
++			break;
++		case FLOW_ACTION_CSUM:
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (data.vlan.num + data.pppoe.num == 2 ||
++			    act->vlan.proto != htons(ETH_P_8021Q)) {
++				ppe->diag[EN75_DIAG_REPL_REJ_ACT]++;
++				return -EOPNOTSUPP;
++			}
++
++			data.vlan.vlans[data.vlan.num].id = act->vlan.vid;
++			data.vlan.vlans[data.vlan.num].proto = act->vlan.proto;
++			data.vlan.num++;
++			break;
++		case FLOW_ACTION_VLAN_POP:
++			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			if (data.pppoe.num == 1 || data.vlan.num == 2) {
++				ppe->diag[EN75_DIAG_REPL_REJ_ACT]++;
++				return -EOPNOTSUPP;
++			}
++
++			data.pppoe.sid = act->pppoe.sid;
++			data.pppoe.num++;
++			break;
++		default:
++			ppe->diag[EN75_DIAG_REPL_REJ_ACT]++;
++			return -EOPNOTSUPP;
++		}
++	}
++
++	/*
++	 * Currently only GDM1 (wired MT7530 switch ports) is wired as a FOE
++	 * egress destination; GDM2 / xPON channel+GEM binding is planned as a
++	 * follow-up. Refuse flows leaving on any other device so they remain
++	 * on the software path instead of being black-holed.
++	 */
++	dsa_port = en75_flow_get_dsa_port(&odev);
++
++	if (!odev || odev != ppe->ndev) {
++		ppe->diag[EN75_DIAG_REPL_REJ_ODEV]++;
++		return -EOPNOTSUPP;
++	}
++
++	/*
++	 * With an MTK DSA special tag in VLAN1/ETYPE, only a single 802.1Q
++	 * VLAN push can be folded into the tag; stacked VLANs would alias in
++	 * VLAN1 and emit one corrupted VID.
++	 */
++	if (dsa_port >= 0 && data.vlan.num > 1) {
++		ppe->diag[EN75_DIAG_REPL_REJ_ACT]++;
++		return -EOPNOTSUPP;
++	}
++
++	if (!is_valid_ether_addr(data.eth.h_source) ||
++	    !is_valid_ether_addr(data.eth.h_dest)) {
++		ppe->diag[EN75_DIAG_REPL_REJ_MAC]++;
++		return -EINVAL;
++	}
++
++	/*
++	 * Egress to the GDM port that feeds the MT7530 switch. The L2 rewrite
++	 * (including any DSA tag or VLAN push) tells the switch which physical
++	 * port to use, so a single GDM serves LAN+WAN entirely in hardware.
++	 */
++	err = en75_foe_entry_prepare(&foe, offload_type, l4proto,
++				     EN75_PPE_PSE_GDM1_PORT,
++				     data.eth.h_source, data.eth.h_dest);
++	if (err)
++		return err;
++
++	if (dsa_port >= 0) {
++		en75_foe_entry_set_dsa(&foe, dsa_port);
++		en75_foe_entry_set_queue(&foe, 3 + dsa_port);
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
++		struct flow_match_ports ports;
++
++		flow_rule_match_ports(rule, &ports);
++		data.src_port = ports.key->src;
++		data.dst_port = ports.key->dst;
++	} else {
++		ppe->diag[EN75_DIAG_REPL_REJ_PORTS]++;
++		return -EOPNOTSUPP;
++	}
++
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
++		struct flow_match_ipv4_addrs addrs;
++
++		flow_rule_match_ipv4_addrs(rule, &addrs);
++		data.v4.src_addr = addrs.key->src;
++		data.v4.dst_addr = addrs.key->dst;
++
++		en75_flow_set_ipv4_addr(&foe, &data, false);
++	}
++
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++		struct flow_match_ipv6_addrs addrs;
++
++		flow_rule_match_ipv6_addrs(rule, &addrs);
++		data.v6.src_addr = addrs.key->src;
++		data.v6.dst_addr = addrs.key->dst;
++
++		en75_foe_entry_set_ipv6_tuple(&foe,
++					      data.v6.src_addr.s6_addr32,
++					      data.src_port,
++					      data.v6.dst_addr.s6_addr32,
++					      data.dst_port);
++	}
++
++	/* Snapshot the ingress tuple now: the second action pass rewrites
++	 * data.*_port / data.v4 in place with the egress (post-NAT) values.
++	 * This key is what the RX-hint commit matches incoming packets on.
++	 */
++	en75_flow_tuple_from_data(&keytuple, addr_type, l4proto, &data);
++
++	flow_action_for_each(i, act, &rule->action) {
++		if (act->id != FLOW_ACTION_MANGLE)
++			continue;
++
++		switch (act->mangle.htype) {
++		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++			err = en75_flow_mangle_ports(act, &data);
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++			err = en75_flow_mangle_ipv4(act, &data);
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++			/* handled earlier */
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++
++		if (err)
++			return err;
++	}
++
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
++		err = en75_flow_set_ipv4_addr(&foe, &data, true);
++		if (err)
++			return err;
++	}
++
++	for (i = 0; i < data.vlan.num; i++)
++		en75_foe_entry_set_vlan(&foe, data.vlan.vlans[i].id);
++
++	if (data.pppoe.num == 1)
++		en75_foe_entry_set_pppoe(&foe, data.pppoe.sid);
++
++	/* Stamp the bind timestamp so the aging scan does not cull the entry
++	 * the moment it is committed.
++	 */
++	foe.ib1 &= ~EN75_FOE_IB1_BIND_TIMESTAMP;
++	foe.ib1 |= en75_ppe_timestamp(ppe);
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	entry->cookie = f->cookie;
++	entry->tuple = keytuple;
++	entry->foe = foe;
++	entry->hash = ~0u;
++	entry->state = EN75_FLOW_PENDING;
++	entry->last_used = jiffies;
++	/*
++	 * Let the first RX bind hint scan immediately. kzalloc leaves last_scan
++	 * = 0, but jiffies starts at INITIAL_JIFFIES (-300*HZ), so a zero reads
++	 * as "scanned ~300s in the future" and the backoff check suppresses every
++	 * commit for the first ~5 min of uptime. Backdate by 1s (> the HZ/10
++	 * backoff) so the first attempt always proceeds.
++	 */
++	entry->last_scan = jiffies - HZ;
++
++	/* Stage only: the entry is published into the live table later, by
++	 * en75_ppe_offload_rx_commit(), once the hardware tells us which slot
++	 * it searches for this tuple. Until then the flow stays on the CPU
++	 * path exactly as before.
++	 */
++	err = rhashtable_insert_fast(&ppe->flow_table, &entry->node,
++				     en75_flow_ht_params);
++	if (err < 0) {
++		kfree(entry);
++		return err;
++	}
++
++	err = rhashtable_insert_fast(&ppe->tuple_table, &entry->tuple_node,
++				     en75_tuple_ht_params);
++	if (err < 0) {
++		rhashtable_remove_fast(&ppe->flow_table, &entry->node,
++				       en75_flow_ht_params);
++		kfree(entry);
++		return err;
++	}
++
++	ppe->diag[keytuple.is_v6 ? EN75_DIAG_REPL_OK6 : EN75_DIAG_REPL_OK4]++;
++
++	return 0;
++}
++
++static bool en75_ppe_slot_tuple_matches(struct en75_ppe *ppe, u32 i,
++					const struct en75_foe_entry *want,
++					u32 want_state)
++{
++	u32 type = FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, want->ib1);
++	u32 ib1;
++
++	if (i >= EN75_PPE_ENTRIES)
++		return false;
++
++	ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++	if (FIELD_GET(EN75_FOE_IB1_STATE, ib1) != want_state)
++		return false;
++	if (FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, ib1) != type)
++		return false;
++	if ((ib1 & EN75_FOE_IB1_UDP) != (want->ib1 & EN75_FOE_IB1_UDP))
++		return false;
++
++	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
++	    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
++		const struct en75_ipv4_tuple *w = &want->ipv4.orig;
++		const struct en75_ipv4_tuple *h = &ppe->foe[i].ipv4.orig;
++
++		return le32_to_cpu(h->src_ip)  == w->src_ip &&
++		       le32_to_cpu(h->dest_ip) == w->dest_ip &&
++		       le32_to_cpu(h->ports)   == w->ports;
++	}
++	if (type == EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T ||
++	    type == EN75_PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++		const struct en75_foe_ipv6 *w = &want->ipv6;
++		const struct en75_foe_ipv6 *h = &ppe->foe[i].ipv6;
++		int j;
++
++		for (j = 0; j < 4; j++)
++			if (le32_to_cpu(h->src_ip[j])  != w->src_ip[j] ||
++			    le32_to_cpu(h->dest_ip[j]) != w->dest_ip[j])
++				return false;
++		if (type == EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++		    le32_to_cpu(h->ports) != w->ports)
++			return false;
++		return true;
++	}
++	return false;
++}
++
++static bool en75_ppe_slot_matches(struct en75_ppe *ppe, u32 i,
++				  const struct en75_foe_entry *want)
++{
++	return en75_ppe_slot_tuple_matches(ppe, i, want, EN75_FOE_STATE_UNBIND);
++}
++
++/* True if live FOE slot @i still holds @want in BIND state. */
++static bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
++				const struct en75_foe_entry *want)
++{
++	return en75_ppe_slot_tuple_matches(ppe, i, want, EN75_FOE_STATE_BIND);
++}
++
++/* True if slot @i does not hold an active BIND entry. */
++static bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i)
++{
++	u32 ib1;
++
++	if (i >= EN75_PPE_ENTRIES)
++		return false;
++
++	ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++	return FIELD_GET(EN75_FOE_IB1_STATE, ib1) != EN75_FOE_STATE_BIND;
++}
++
++static int
++en75_ppe_offload_destroy(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++	unsigned long flags;
++
++	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
++				  en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	rhashtable_remove_fast(&ppe->tuple_table, &entry->tuple_node,
++			       en75_tuple_ht_params);
++	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
++			       en75_flow_ht_params);
++
++	/*
++	 * Serialise the slot teardown and the DEAD transition against a
++	 * concurrent RX-hint commit, and only clear the hardware slot if it
++	 * still belongs to this flow (it may have aged out and been reused).
++	 */
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	if (entry->state == EN75_FLOW_COMMITTED &&
++	    en75_ppe_slot_owned(ppe, entry->hash, &entry->foe))
++		__en75_ppe_foe_clear(ppe, entry->hash);
++	entry->state = EN75_FLOW_DEAD;
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++
++	kfree_rcu(entry, rcu);
++
++	return 0;
++}
++
++static int
++en75_ppe_offload_stats(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++	unsigned long flags;
++
++	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
++				  en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	/*
++	 * Hardware updates ib1 BIND_TIMESTAMP whenever a bound flow forwards a
++	 * packet. Refresh last_used only when that timestamp advances, return
++	 * aged-out slots to PENDING, and let idle or unbound flows time out.
++	 */
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	if (entry->state == EN75_FLOW_COMMITTED) {
++		if (en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
++			u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[entry->hash].ib1));
++			u16 ts = ib1 & EN75_FOE_IB1_BIND_TIMESTAMP;
++
++			if (ts != entry->last_ts) {
++				entry->last_ts = ts;
++				entry->last_used = jiffies;
++			}
++		} else {
++			entry->hash = ~0u;
++			entry->state = EN75_FLOW_PENDING;
++		}
++	}
++	f->stats.lastused = entry->last_used;
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++
++	return 0;
++}
++
++/* Min jiffies between engine-slot scans for one still-unbound flow. */
++#define EN75_PPE_SCAN_BACKOFF (HZ / 10)
++
++/*
++ * The slot the engine actually searches. The RX descriptor's ppe_entry field
++ * reports the matching FOE entry scaled by 80/32 = 2.5 (the engine counts in
++ * 32-byte units while an entry is 80 bytes), so the field holds real_slot*5/2.
++ * Verified on hardware: hw_slot 40->16, 6840->2736, 4440->1776, 4510->1804.
++ *
++ * But ppe_entry is only 14 bits (max 16383) while real_slot*5/2 reaches 40957
++ * for the upper slots, so the field is TRUNCATED mod 16384. Every slot this
++ * O(1) path is asked to produce is a *primary* hash slot (hash<<1, see
++ * EN75_PPE_HASH_OFFSET in econet_foe.h: two FOE entries share a bucket, and
++ * only the even bucket-base address is ever computed by a hash function -
++ * the odd "second way" of a colliding pair is the engine's own choice, never
++ * ours), so real_slot is always even here and real_slot*5/2 = 5*hash. The
++ * truncation then drops whole multiples of 16384: field = 5*hash - m*16384
++ * with the wrap count m in {0,1,2} (5*hash <= 40955 < 3*16384). m is
++ * recoverable directly: since -16384 == 1 mod 5, field mod 5 == (5*hash -
++ * m*16384) mod 5 == m. Undo the wrap before scaling:
++ *   real_slot = (hw_slot + (hw_slot % 5) * 16384) * 2 / 5
++ * This makes the upper ~60% of the table O(1) too (previously they missed the
++ * scaled guess and fell through to the full scan, pinning the CPU in softirq).
++ * If the engine ever reports the odd "second way" slot of a bucket instead
++ * (a real 2-way collision), this formula is not guaranteed to invert it
++ * correctly - the full scan below remains the safety net for exactly that
++ * case, and for any other genuinely unexpected descriptor.
++ */
++/*
++ * The engine's FOE hash for IPv4, verified on hardware against the engine's
++ * own learned UNBIND slots (30/30 exact). It returns the descriptor-scaled
++ * value (real_slot * 5/2), so the live table index is that * 2 / 5. Inputs are
++ * the host-order orig tuple, exactly as staged in entry->foe:
++ *   s1 = ports, s3 = dest_ip, s6 = src_ip
++ *   s7 = (~s1 & s6) | (s3 & s1)
++ *   s2 = (s1 ^ s3 ^ s6) ^ ror32(s7, 24)
++ *   fold = (s2 & 0x1fff) ^ ((s2 >> 13) & 0x1fff) ^ (s2 >> 26)
++ *   slot = ((fold & 0x1fff) << 1) * 2 / 5
++ * This places the BIND at the exact slot the engine searches, with no
++ * descriptor hint and no table scan, so it works for every flow (not just the
++ * ~40% the 14-bit descriptor field could address) and beats the engine's own
++ * FORWARD_BUILD auto-bind to the slot.
++ */
++static u32 en75_ppe_ipv4_hash_slot(const struct en75_foe_entry *want)
++{
++	u32 s1 = want->ipv4.orig.ports;
++	u32 s3 = want->ipv4.orig.dest_ip;
++	u32 s6 = want->ipv4.orig.src_ip;
++	u32 s7 = ((~s1) & s6) | (s3 & s1);
++	u32 s2 = (s1 ^ s3 ^ s6) ^ ((s7 >> 24) | (s7 << 8));	/* ^ ror32(s7,24) */
++	u32 fold = ((s2 & 0x1fff) ^ ((s2 >> 13) & 0x1fff) ^ (s2 >> 26)) & 0x1fff;
++
++	return ((fold << 1) * 2) / 5;
++}
++
++static int en75_ppe_find_engine_slot(struct en75_ppe *ppe,
++				     const struct en75_foe_entry *want,
++				     u32 hw_slot)
++{
++	u32 type = FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, want->ib1);
++	u32 i, cand;
++
++	cand = (hw_slot + (hw_slot % 5) * EN75_PPE_ENTRIES) * 2 / 5;
++	if (en75_ppe_slot_matches(ppe, cand, want))
++		return cand;
++
++	for (i = 0; i < EN75_PPE_ENTRIES; i++)
++		if (en75_ppe_slot_matches(ppe, i, want))
++			return i;
++
++	/*
++	 * If FORWARD_BUILD has not learned this flow yet, IPv4 can still use
++	 * the recovered vendor hash as a fallback, provided the slot is not
++	 * currently occupied by another live BIND entry.
++	 */
++	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
++	    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
++		i = en75_ppe_ipv4_hash_slot(want);
++		if (en75_ppe_slot_reusable(ppe, i))
++			return (int)i;
++	}
++
++	/*
++	 * IPv6 has no equivalent recovered hash; the descriptor-scaled
++	 * candidate and the full scan above already covered every type,
++	 * so there is nothing left to try.
++	 */
++	return -1;
++}
++
++void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
++				u32 hw_slot)
++{
++	struct en75_flow_entry *entry;
++	struct en75_flow_tuple key;
++	unsigned long flags;
++
++	if (IS_ERR_OR_NULL(ppe) || !ppe->tuple_table_ready)
++		return;
++	if (hw_slot >= EN75_PPE_ENTRIES)
++		return;
++
++	ppe->diag[EN75_DIAG_RXC_CALL]++;
++
++	en75_flow_tuple_from_skb(&key, skb,
++				 ppe->ndev && netdev_uses_dsa(ppe->ndev));
++	if (!key.l4proto) {
++		ppe->diag[EN75_DIAG_RXC_NOPARSE]++;
++		return;
++	}
++
++	rcu_read_lock();
++	entry = rhashtable_lookup(&ppe->tuple_table, &key,
++				  en75_tuple_ht_params);
++	if (!entry) {
++		ppe->diag[key.is_v6 ? EN75_DIAG_RXC_NOLK6 :
++				      EN75_DIAG_RXC_NOLK4]++;
++	} else {
++		enum en75_flow_state state = READ_ONCE(entry->state);
++
++		if (state == EN75_FLOW_COMMITTED) {
++			spin_lock_irqsave(&ppe->foe_lock, flags);
++			if (entry->state == EN75_FLOW_COMMITTED &&
++			    !en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
++				entry->hash = ~0u;
++				entry->state = EN75_FLOW_PENDING;
++			}
++			state = entry->state;
++			spin_unlock_irqrestore(&ppe->foe_lock, flags);
++		}
++
++		if (state != EN75_FLOW_PENDING) {
++			ppe->diag[EN75_DIAG_RXC_NOTPEND]++;
++		} else if (time_before(jiffies,
++				       READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
++			ppe->diag[EN75_DIAG_RXC_BACKOFF]++;
++		} else {
++			int slot;
++
++			WRITE_ONCE(entry->last_scan, jiffies);
++
++			slot = en75_ppe_find_engine_slot(ppe, &entry->foe, hw_slot);
++			if (slot < 0) {
++				ppe->diag[key.is_v6 ? EN75_DIAG_RXC_NOSLOT6 :
++						      EN75_DIAG_RXC_NOSLOT4]++;
++			} else {
++				spin_lock_irqsave(&ppe->foe_lock, flags);
++				if (entry->state == EN75_FLOW_PENDING &&
++				    en75_ppe_slot_reusable(ppe, slot)) {
++					struct en75_foe_entry e = entry->foe;
++					u16 ts = en75_ppe_timestamp(ppe);
++
++					e.ib1 &= ~(EN75_FOE_IB1_STATE |
++						   EN75_FOE_IB1_BIND_TIMESTAMP);
++					e.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE,
++							    EN75_FOE_STATE_BIND) | ts;
++					__en75_ppe_foe_commit(ppe, slot, &e);
++					entry->hash = slot;
++					entry->last_ts = ts;
++					entry->last_used = jiffies;
++					entry->state = EN75_FLOW_COMMITTED;
++					ppe->diag[key.is_v6 ? EN75_DIAG_RXC_BOUND6 :
++							      EN75_DIAG_RXC_BOUND4]++;
++				}
++				spin_unlock_irqrestore(&ppe->foe_lock, flags);
++			}
++		}
++	}
++	rcu_read_unlock();
++}
++
++int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct flow_cls_offload *cls)
++{
++	int err;
++
++	if (IS_ERR_OR_NULL(ppe) || !ppe->flow_table_ready)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ppe->offload_mutex);
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		err = en75_ppe_offload_replace(ppe, cls);
++		break;
++	case FLOW_CLS_DESTROY:
++		err = en75_ppe_offload_destroy(ppe, cls);
++		break;
++	case FLOW_CLS_STATS:
++		err = en75_ppe_offload_stats(ppe, cls);
++		break;
++	default:
++		err = -EOPNOTSUPP;
++		break;
++	}
++	mutex_unlock(&ppe->offload_mutex);
++
++	return err;
++}
++
++/*
++ * Indirect flow blocks. Without DSA the kernel flowtable offers a flow on the
++ * higher-layer device it traverses (a bridge or VLAN), which has no
++ * ndo_setup_tc of its own, so the offload is delivered through the indirect
++ * block mechanism instead of the port's direct ndo_setup_tc. We accept every
++ * such device: a flow that does not actually traverse our hardware simply
++ * never matches a packet and ages out, and en75_ppe_offload_replace() already
++ * rejects anything whose resolved egress is not GDM1.
++ */
++struct en75_indr_priv {
++	struct list_head list;
++	struct net_device *dev;
++	struct en75_ppe *ppe;
++};
++
++static int en75_setup_indr_block_cb(enum tc_setup_type type, void *type_data,
++				    void *cb_priv)
++{
++	struct en75_indr_priv *priv = cb_priv;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	return en75_ppe_offload_cmd(priv->ppe, type_data);
++}
++
++static struct en75_indr_priv *
++en75_indr_block_cb_lookup(struct en75_ppe *ppe, struct net_device *dev)
++{
++	struct en75_indr_priv *priv;
++
++	list_for_each_entry(priv, &ppe->indr_block_list, list)
++		if (priv->dev == dev)
++			return priv;
++
++	return NULL;
++}
++
++static void en75_setup_indr_rel(void *cb_priv)
++{
++	struct en75_indr_priv *priv = cb_priv;
++
++	list_del(&priv->list);
++	kfree(priv);
++}
++
++static int en75_setup_indr_block(struct net_device *dev, struct Qdisc *sch,
++				 struct en75_ppe *ppe,
++				 struct flow_block_offload *f, void *data,
++				 void (*cleanup)(struct flow_block_cb *block_cb))
++{
++	struct en75_indr_priv *cb_priv;
++	struct flow_block_cb *block_cb;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		cb_priv = kmalloc(sizeof(*cb_priv), GFP_KERNEL);
++		if (!cb_priv)
++			return -ENOMEM;
++
++		cb_priv->dev = dev;
++		cb_priv->ppe = ppe;
++		list_add(&cb_priv->list, &ppe->indr_block_list);
++
++		block_cb = flow_indr_block_cb_alloc(en75_setup_indr_block_cb,
++						    cb_priv, cb_priv,
++						    en75_setup_indr_rel, f,
++						    dev, sch, data, ppe,
++						    cleanup);
++		if (IS_ERR(block_cb)) {
++			list_del(&cb_priv->list);
++			kfree(cb_priv);
++			return PTR_ERR(block_cb);
++		}
++
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &ppe->indr_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		cb_priv = en75_indr_block_cb_lookup(ppe, dev);
++		if (!cb_priv)
++			return -ENOENT;
++
++		block_cb = flow_block_cb_lookup(f->block,
++						en75_setup_indr_block_cb,
++						cb_priv);
++		if (!block_cb)
++			return -ENOENT;
++
++		flow_indr_block_cb_remove(block_cb, f);
++		list_del(&block_cb->driver_list);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int en75_setup_indr_cb(struct net_device *dev, struct Qdisc *sch,
++			      void *cb_priv, enum tc_setup_type type,
++			      void *type_data, void *data,
++			      void (*cleanup)(struct flow_block_cb *block_cb))
++{
++	struct en75_ppe *ppe = cb_priv;
++
++	if (!dev)
++		return -EOPNOTSUPP;
++
++	switch (type) {
++	case TC_SETUP_BLOCK:
++	case TC_SETUP_FT:
++		return en75_setup_indr_block(dev, sch, ppe, type_data, data,
++					     cleanup);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static const char * const en75_diag_names[EN75_DIAG_COUNT] = {
++	[EN75_DIAG_RXC_CALL]	  = "rxc_call",
++	[EN75_DIAG_RXC_NOPARSE]	  = "rxc_noparse",
++	[EN75_DIAG_RXC_NOLK4]	  = "rxc_nolookup_v4",
++	[EN75_DIAG_RXC_NOLK6]	  = "rxc_nolookup_v6",
++	[EN75_DIAG_RXC_NOTPEND]	  = "rxc_notpending",
++	[EN75_DIAG_RXC_BACKOFF]	  = "rxc_backoff",
++	[EN75_DIAG_RXC_NOSLOT4]	  = "rxc_noslot_v4",
++	[EN75_DIAG_RXC_NOSLOT6]	  = "rxc_noslot_v6",
++	[EN75_DIAG_RXC_BOUND4]	  = "rxc_bound_v4",
++	[EN75_DIAG_RXC_BOUND6]	  = "rxc_bound_v6",
++	[EN75_DIAG_REPL_OK4]	  = "repl_ok_v4",
++	[EN75_DIAG_REPL_OK6]	  = "repl_ok_v6",
++	[EN75_DIAG_REPL_REJ_BASIC] = "repl_rej_basic",
++	[EN75_DIAG_REPL_REJ_ACT]  = "repl_rej_action",
++	[EN75_DIAG_REPL_REJ_ODEV] = "repl_rej_odev",
++	[EN75_DIAG_REPL_REJ_MAC]  = "repl_rej_mac",
++	[EN75_DIAG_REPL_REJ_PORTS] = "repl_rej_ports",
++};
++
++static int en75_diag_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++	int i;
++
++	for (i = 0; i < EN75_DIAG_COUNT; i++)
++		seq_printf(m, "%-16s %u\n", en75_diag_names[i], ppe->diag[i]);
++	for (i = 0; i < 32; i++)
++		if (ppe->diag_crsn[i])
++			seq_printf(m, "crsn_%02x          %u\n", i,
++				   ppe->diag_crsn[i]);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(en75_diag);
++
++int en75_ppe_offload_init(struct en75_ppe *ppe)
++{
++	int err;
++
++	INIT_LIST_HEAD(&ppe->indr_block_list);
++	INIT_LIST_HEAD(&ppe->indr_block_cb_list);
++
++	err = rhashtable_init(&ppe->flow_table, &en75_flow_ht_params);
++	if (err)
++		return err;
++
++	err = rhashtable_init(&ppe->tuple_table, &en75_tuple_ht_params);
++	if (err) {
++		rhashtable_destroy(&ppe->flow_table);
++		return err;
++	}
++
++	err = flow_indr_dev_register(en75_setup_indr_cb, ppe);
++	if (err) {
++		rhashtable_destroy(&ppe->tuple_table);
++		rhashtable_destroy(&ppe->flow_table);
++		return err;
++	}
++
++	ppe->flow_table_ready = true;
++	ppe->tuple_table_ready = true;
++
++	debugfs_create_file("diag", 0444, ppe->debugfs, ppe,
++			    &en75_diag_fops);
++
++	return 0;
++}
++
++static void en75_flow_free_cb(void *ptr, void *arg)
++{
++	kfree(ptr);
++}
++
++void en75_ppe_offload_deinit(struct en75_ppe *ppe)
++{
++	if (!ppe->flow_table_ready)
++		return;
++
++	ppe->flow_table_ready = false;
++	ppe->tuple_table_ready = false;
++	flow_indr_dev_unregister(en75_setup_indr_cb, ppe, en75_setup_indr_rel);
++	/* Wait out any RX-hint lookup that already passed the ready check. */
++	synchronize_rcu();
++	/* Drop the tuple index first so no RX commit can find an entry while
++	 * the cookie table is being torn down and the entries freed.
++	 */
++	rhashtable_destroy(&ppe->tuple_table);
++	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
++}

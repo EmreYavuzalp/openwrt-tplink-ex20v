@@ -1,0 +1,14 @@
+{
+	"admin/services/emergency-intercom": {
+		"title": "Emergency Intercom",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "emergency-intercom/intercom"
+		},
+		"depends": {
+			"acl": [ "luci-app-emergency-intercom" ],
+			"uci": { "emergency_intercom": true }
+		}
+	}
+}

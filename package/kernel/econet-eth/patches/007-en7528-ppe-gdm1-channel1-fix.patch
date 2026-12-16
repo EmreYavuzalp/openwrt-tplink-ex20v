@@ -1,0 +1,79 @@
+diff -ruN a/econet_foe.c b/econet_foe.c
+--- a/econet_foe.c	2026-12-05 19:29:15.218852310 +0300
++++ b/econet_foe.c	2026-12-05 19:29:42.301395397 +0300
+@@ -299,6 +299,31 @@
+ }
+ 
+ /**
++ * en75_foe_entry_set_en7528_gdm1() - encode wired GDM1/DSA egress on EN7528.
++ *
++ * When WED is active (NP_SCU+0x70 = 0x23), the EN7528 LAN arbiter intercepts
++ * channel 0 (WDMA1 RX1) even for direct GDM1 PPE entries. Route wired DSA
++ * flows via QDMA_LAN (QID 0, channel 1) and force channel 1 + actdp = 7 for
++ * all non-WDMA GDM1 egress flows.
++ */
++int en75_foe_entry_set_en7528_gdm1(struct en75_foe_entry *entry, bool dsa)
++{
++	u32 *udf = en75_foe_entry_udf(entry);
++
++	if (dsa) {
++		en75_foe_entry_set_pse_port(entry, EN75_FOE_V1_FP_QDMA_LAN);
++		en75_foe_entry_set_queue(entry, 0);
++	}
++
++	*udf &= ~(EN75_FOE_V1_CHANNEL | EN75_FOE_V1_SHAPER_ID |
++		  EN75_FOE_V1_ACTDP);
++	*udf |= FIELD_PREP(EN75_FOE_V1_CHANNEL, 1) |
++		FIELD_PREP(EN75_FOE_V1_ACTDP, EN75_PPE_PSE_GDM1_PORT + 6);
++
++	return 0;
++}
++
++/**
+  * en75_foe_entry_set_wdma() - route a bound FOE v1 entry to EN7528 WDMA/WED1.
+  *
+  * EN7528 WDMA/WED receives (wcid << 6) | bss out-of-band in WDMA RX info3
+diff -ruN a/econet_foe.h b/econet_foe.h
+--- a/econet_foe.h	2026-12-05 19:29:21.950490180 +0300
++++ b/econet_foe.h	2026-12-05 19:29:42.277396688 +0300
+@@ -189,6 +189,7 @@
+ int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port);
+ int en75_foe_entry_set_queue(struct en75_foe_entry *entry, int queue);
+ int en75_foe_entry_set_actdp(struct en75_foe_entry *entry, u8 actdp);
++int en75_foe_entry_set_en7528_gdm1(struct en75_foe_entry *entry, bool dsa);
+ int en75_foe_entry_set_wdma(struct en75_foe_entry *entry, u8 idx, u8 queue,
+ 			    u8 bss, u16 wcid);
+ int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid);
+diff -ruN a/econet_ppe_offload.c b/econet_ppe_offload.c
+--- a/econet_ppe_offload.c	2026-12-05 19:29:15.218852310 +0300
++++ b/econet_ppe_offload.c	2026-12-05 19:29:42.329393891 +0300
+@@ -556,12 +556,13 @@
+ 	} else {
+ 		if (dsa_port >= 0) {
+ 			en75_foe_entry_set_dsa(&foe, dsa_port);
+-			en75_foe_entry_set_queue(&foe, 3 + dsa_port);
++			if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++				en75_foe_entry_set_queue(&foe, 3 + dsa_port);
+ 		}
+ 		if (vlan_push)
+ 			en75_foe_entry_set_vlan(&foe, out_vlan);
+ 		if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+-			en75_foe_entry_set_actdp(&foe, EN75_PPE_PSE_GDM1_PORT + 6);
++			en75_foe_entry_set_en7528_gdm1(&foe, dsa_port >= 0);
+ 	}
+ 
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+@@ -787,10 +788,11 @@
+ 	} else {
+ 		if (dsa_port >= 0) {
+ 			en75_foe_entry_set_dsa(&foe, dsa_port);
+-			en75_foe_entry_set_queue(&foe, 3 + dsa_port);
++			if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++				en75_foe_entry_set_queue(&foe, 3 + dsa_port);
+ 		}
+ 		if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+-			en75_foe_entry_set_actdp(&foe, EN75_PPE_PSE_GDM1_PORT + 6);
++			en75_foe_entry_set_en7528_gdm1(&foe, dsa_port >= 0);
+ 	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
